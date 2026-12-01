@@ -4,7 +4,7 @@ plugins {
 }
 
 group = "org.agty"
-version = "0.13.0"
+version = "0.15.19"
 
 repositories {
     mavenCentral()
@@ -14,8 +14,13 @@ repositories {
 dependencies {
     intellijPlatform {
         val localIde = providers.gradleProperty("localIdePath")
-        if (localIde.isPresent) local(localIde.get()) else intellijIdea("2025.3")
-        javaCompiler("253.28294.334")
+        val androidStudioVersion = providers.gradleProperty("androidStudioVersion")
+        when {
+            localIde.isPresent -> local(localIde.get())
+            androidStudioVersion.isPresent -> androidStudio(androidStudioVersion.get())
+            else -> intellijIdea("2025.3")
+        }
+        javaCompiler()
         testFramework(org.jetbrains.intellij.platform.gradle.TestFrameworkType.Bundled)
     }
     implementation("com.google.code.gson:gson:2.11.0")
@@ -30,13 +35,31 @@ dependencies {
 
 java { toolchain { languageVersion = JavaLanguageVersion.of(21) } }
 tasks.withType<JavaCompile>().configureEach { options.encoding = "UTF-8" }
+tasks.named<org.jetbrains.intellij.platform.gradle.tasks.BuildSearchableOptionsTask>("buildSearchableOptions") {
+    // Index our settings without starting unrelated bundled cloud services (e.g. Grazie).
+    // IDEA also loads the core and required plugin dependencies automatically.
+    systemProperty("idea.load.plugins.id", "org.agty.aiassistant")
+}
 tasks.test {
     useJUnitPlatform()
     systemProperty("fixture.classes", sourceSets["test"].output.classesDirs.asPath)
+    systemProperty("jcef.smoke", providers.gradleProperty("jcefSmoke").getOrElse("false"))
+    systemProperty("real.codex.smoke", providers.gradleProperty("realCodexSmoke").getOrElse("false"))
+    if (providers.gradleProperty("jcefSmoke").getOrElse("false").toBoolean()) {
+        // Chromium's external extension provider otherwise creates jbr/lib/extensions in the
+        // immutable Gradle SDK transform, breaking the next fresh daemon / IDE project import.
+        systemProperty("ide.browser.jcef.extra.args", "--disable-extensions,--disable-default-apps")
+    }
 }
 
 intellijPlatform {
+    pluginVerification {
+        ides {
+            current()
+            providers.gradleProperty("verifyIdePath").orNull?.let { local(file(it)) }
+        }
+    }
     pluginConfiguration {
-        ideaVersion { sinceBuild = "253"; untilBuild = "253.*" }
+        ideaVersion { sinceBuild = "251"; untilBuild = "253.*" }
     }
 }

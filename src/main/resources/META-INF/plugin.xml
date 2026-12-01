@@ -1,11 +1,11 @@
 <idea-plugin>
     <id>org.agty.aiassistant</id>
     <name>AGTY AI Assistant</name>
-    <version>0.13.0</version>
-    <idea-version since-build="253" until-build="253.*"/>
+    <version>0.15.19</version>
+    <idea-version since-build="251" until-build="253.*"/>
     <vendor>AGTY</vendor>
     <description><![CDATA[
-        Chat with multiple AI providers from IntelliJ IDEA. Codex CLI is the first supported provider.
+        Chat with multiple AI providers from IntelliJ IDEA and Android Studio. Codex CLI is the first supported provider.
         Configure providers under Settings | Tools | AGTY AI Assistant.
     ]]></description>
     <depends>com.intellij.modules.platform</depends>
@@ -21,7 +21,8 @@
             factoryClass="org.agty.aiassistant.ui.AiAssistantToolWindowFactory"/>
     </extensions>
     <actions>
-        <group id="org.agty.aiassistant.editor.group" text="AGTY AI Assistant" popup="true">
+        <group id="org.agty.aiassistant.editor.group"
+            class="org.agty.aiassistant.actions.EditorContextActionGroup" text="AGTY AI Assistant" popup="true">
             <add-to-group group-id="EditorPopupMenu" anchor="last"/>
             <action id="org.agty.aiassistant.editor.explain"
                 class="org.agty.aiassistant.actions.ExplainEditorContextAction"

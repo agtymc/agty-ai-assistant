@@ -24,23 +24,32 @@ import java.util.*;
 import java.util.function.Consumer;
 
 public final class ChatTranscript extends JPanel implements Disposable {
-    private record Entry(String title, String markdown, boolean activity, boolean complete, String artifact) {
-        Entry(String title, String markdown, boolean activity, boolean complete) { this(title, markdown, activity, complete, ""); }
+    private record Entry(String title, String markdown, boolean activity, boolean complete, String artifact, String imageArtifact) {
+        Entry(String title, String markdown, boolean activity, boolean complete, String artifact) { this(title, markdown, activity, complete, artifact, ""); }
+        Entry(String title, String markdown, boolean activity, boolean complete) { this(title, markdown, activity, complete, "", ""); }
     }
+    private final ImagePreviews imagePreviews = new ImagePreviews();
+    private java.util.function.Supplier<Map<String, String>> userImages = java.util.Map::of;
+    public void setUserImages(java.util.function.Supplier<Map<String, String>> images) { userImages = images; }
     private final Project project;
-    private BrowserTranscript browser;
+    private final java.util.function.Supplier<Path> directory;
+    private TranscriptBrowser browser;
+    private final java.util.function.BiFunction<Consumer<String>, Runnable, TranscriptBrowser> browserFactory;
+    private boolean browserFailed;
     private final Runnable appearanceListener = this::schedule;
     private final Consumer<String> status;
     private final LinkedHashMap<String, Entry> entries = new LinkedHashMap<>();
     private final Set<String> expanded = new HashSet<>();
-    private final JEditorPane view = new JEditorPane() {
-        @Override public boolean getScrollableTracksViewportWidth() { return ChatAppearance.getInstance().getState().wrapCode; }
-    };
+    private final SwingTranscriptPane view = new SwingTranscriptPane();
     private final JBScrollPane scroll = new JBScrollPane(view);
     private final MarkdownRenderer markdown;
     private final javax.swing.Timer repaintTimer;
     private final PropertyChangeListener themeListener;
+    private final Runnable stopScaleUpdates;
     private boolean disposed;
+    private boolean renderPending;
+    private String displayedSwingHtml = "";
+    private int renderVersion;
     private int serial;
     private Runnable onChange = () -> {};
     public void onChange(Runnable callback) { onChange = callback; }
@@ -49,52 +58,93 @@ public final class ChatTranscript extends JPanel implements Disposable {
         entries.forEach((id, entry) -> {
             var message = new org.agty.aiassistant.chat.ChatSessions.Message();
             message.id = id; message.title = entry.title(); message.markdown = entry.markdown();
-            message.activity = entry.activity(); message.complete = entry.complete(); message.artifact = entry.artifact(); result.add(message);
+            message.activity = entry.activity(); message.complete = entry.complete(); message.artifact = entry.artifact(); message.imageArtifact = entry.imageArtifact(); result.add(message);
         });
         return result;
     }
     public void synchronize(java.util.List<org.agty.aiassistant.chat.ChatSessions.Message> messages) {
         entries.clear();
         for (var message : messages) entries.put(message.id,
-                new Entry(message.title, message.markdown, message.activity, message.complete, message.artifact));
+                new Entry(message.title, message.markdown, message.activity, message.complete, message.artifact, message.imageArtifact));
         schedule();
     }
     public void restore(java.util.List<org.agty.aiassistant.chat.ChatSessions.Message> messages) {
+        imagePreviews.clear();
+        resetSwingDocument();
         entries.clear(); expanded.clear();
         if (browser != null) browser.resetScroll();
         for (var message : messages) {
             if (message.activity && message.title.startsWith("Пояснение") && message.markdown.isBlank()) continue;
             entries.put(message.id, new Entry(
-                    message.title + (message.complete ? "" : " · прервано"), message.markdown, message.activity, true, message.artifact));
+                    message.title + (message.complete ? "" : " · прервано"), message.markdown, message.activity, true, message.artifact, message.imageArtifact));
         }
         schedule();
     }
 
-    public ChatTranscript(Project project, Consumer<String> status) {
+    public ChatTranscript(Project project, Consumer<String> status) { this(project, status, () -> Path.of(project.getBasePath())); }
+    public ChatTranscript(Project project, Consumer<String> status, java.util.function.Supplier<Path> directory) {
+        this(project, status, directory, BrowserTranscript::createIfAvailable);
+    }
+    ChatTranscript(Project project, Consumer<String> status, java.util.function.Supplier<Path> directory,
+                   java.util.function.BiFunction<Consumer<String>, Runnable, TranscriptBrowser> browserFactory) {
         super(new BorderLayout());
-        this.project = project;
+        this.browserFactory = browserFactory;
+        this.project = project; this.directory = directory;
         this.status = status;
         markdown = new MarkdownRenderer((language, code) -> CodeHighlighting.html(project, language, code));
         view.setEditorKit(new WrappingHtmlKit());
         view.setEditable(false);
         view.putClientProperty(JEditorPane.HONOR_DISPLAY_PROPERTIES, true);
+        view.putClientProperty(JEditorPane.W3C_LENGTH_UNITS, true);
         ((DefaultCaret) view.getCaret()).setUpdatePolicy(DefaultCaret.NEVER_UPDATE);
         view.getAccessibleContext().setAccessibleName("Сообщения и ход работы ассистента");
         view.addHyperlinkListener(e -> { if (e.getEventType() == HyperlinkEvent.EventType.ACTIVATED) activate(e.getDescription()); });
-        if (!ApplicationManager.getApplication().isHeadlessEnvironment() && com.intellij.ui.jcef.JBCefApp.isSupported()) {
-            try { browser = new BrowserTranscript(this::activate); }
-            catch (RuntimeException e) { status.accept("Браузер чата недоступен; используется Swing."); }
-        }
-        markdown.browser(browser != null);
         scroll.setBorder(null);
-        add(browser == null ? scroll : browser.component(), BorderLayout.CENTER);
+        add(scroll, BorderLayout.CENTER);
         repaintTimer = new javax.swing.Timer(120, e -> render());
         repaintTimer.setRepeats(false);
+        stopScaleUpdates = ChatTypography.onScaleChange(this::schedule);
+        view.onSelectionReleased(() -> { if (renderPending) requestRender(); });
         themeListener = e -> { if ("lookAndFeel".equals(e.getPropertyName())) schedule(); };
         UIManager.addPropertyChangeListener(themeListener);
         ChatAppearance.getInstance().addListener(appearanceListener);
+        selectRenderer();
     }
-    public void clear() { entries.clear(); expanded.clear(); schedule(); }
+    private void selectRenderer() {
+        boolean requested = ChatAppearance.getInstance().getState().useJcef;
+        if (requested == (browser != null) || (requested && browserFailed)) return;
+        if (!requested && browser != null) releaseBrowser();
+        if (requested && browser == null && !browserFailed) {
+            try {
+                view.resetSelection();
+                browser = browserFactory.apply(this::activate, this::browserUnavailable);
+                if (browser == null) { browserUnavailable(); return; }
+                remove(scroll); add(browser.component(), BorderLayout.CENTER);
+            } catch (RuntimeException | LinkageError e) { browserUnavailable(); }
+        }
+        markdown.browser(browser != null);
+        revalidate(); repaint();
+    }
+    private void releaseBrowser() {
+        var previous = browser; browser = null;
+        if (previous != null) {
+            remove(previous.component());
+            try { previous.dispose(); } catch (RuntimeException | LinkageError ignored) { }
+        }
+        markdown.browser(false); view.resetSelection(); add(scroll, BorderLayout.CENTER);
+    }
+    private void browserUnavailable() {
+        if (disposed || browserFailed) return;
+        browserFailed = true;
+        releaseBrowser(); revalidate(); repaint();
+        status.accept("JCEF недоступен. Чат продолжает работать в Swing; сообщения и задача сохранены.");
+        schedule();
+    }
+    public void clear() { resetSwingDocument(); if (browser != null) browser.resetScroll(); entries.clear(); expanded.clear(); schedule(); }
+    private void resetSwingDocument() {
+        renderPending = false; renderVersion++; displayedSwingHtml = "";
+        view.resetSelection(); view.setText(""); markdown.reset();
+    }
     public void message(String title, String text) { put("local-" + UUID.randomUUID(), new Entry(title, text, false, true)); }
     public void event(String requestId, String provider, ChatEvent event) {
         String id = requestId + ":" + (event.id().isEmpty() ? "event-" + serial++ : event.id());
@@ -105,6 +155,36 @@ public final class ChatTranscript extends JPanel implements Disposable {
         }
         put(id, new Entry(activity ? event.title() : provider, event.text(), activity, event.complete()));
     }
+    private String userMessageHtml(String text) {
+        return userMessageHtml(text, userImages.get(), browser != null, this::imageHtml);
+    }
+
+    static String userMessageHtml(String text, Map<String, String> references, boolean browser,
+                                  java.util.function.Function<String, String> images) {
+        var html = new StringBuilder();
+        int cursor = 0;
+        while (cursor < text.length()) {
+            int next = text.length(); String marker = null, reference = null;
+            for (var entry : references.entrySet()) {
+                if (entry.getKey().isEmpty() || !entry.getValue().startsWith(org.agty.aiassistant.history.ClipboardImages.PREFIX)) continue;
+                int offset = text.indexOf(entry.getKey(), cursor);
+                if (offset >= 0 && offset < next) { next = offset; marker = entry.getKey(); reference = entry.getValue(); }
+            }
+            if (marker == null) { html.append(MarkdownRenderer.userText(text.substring(cursor), browser)); break; }
+            int end = next + marker.length();
+            html.append(MarkdownRenderer.userText(text.substring(cursor, end), browser));
+            html.append(images.apply(reference.substring(org.agty.aiassistant.history.ClipboardImages.PREFIX.length())));
+            cursor = end;
+        }
+        return html.toString();
+    }
+
+    private String imageHtml(String id) {
+        var preview = imagePreviews.get(id, this::schedule);
+        return "<div><a href=\"" + markdown.action("image-artifact", id) + "\">"
+                + (preview == null ? "Загрузка изображения…" : preview.html(browser != null, Math.max(48, getWidth() - 112))) + "</a></div>";
+    }
+
     public void finishRequest(String requestId, boolean success) {
         entries.replaceAll((id, entry) -> id.startsWith(requestId + ":") && !entry.complete()
                 ? new Entry(entry.title() + (success ? " · завершено" : " · прервано"), entry.markdown(), entry.activity(), true)
@@ -112,59 +192,109 @@ public final class ChatTranscript extends JPanel implements Disposable {
         schedule();
     }
     private void put(String id, Entry entry) {
-        String text = entry.markdown();
-        if (text.length() > 100_000) entry = new Entry(entry.title(), text.substring(0, 100_000) + "\n\n… отображение сокращено", entry.activity(), entry.complete());
         if (entry.equals(entries.get(id))) return;
         entries.put(id, entry);
-        int length = entries.values().stream().mapToInt(e -> e.markdown().length()).sum();
-        while (entries.size() > 300 || length > 500_000) {
-            String first = entries.keySet().iterator().next();
-            length -= entries.remove(first).markdown().length();
-            expanded.remove(first);
-        }
         schedule();
     }
-    private void schedule() { onChange.run(); if (!disposed && !repaintTimer.isRunning()) repaintTimer.start(); }
+    private void schedule() { onChange.run(); requestRender(); }
+    private void requestRender() {
+        if (disposed) return;
+        renderPending = true;
+        if (!repaintTimer.isRunning() && (browser != null || !view.hasSelectionOrDrag())) repaintTimer.start();
+    }
     private void render() {
         if (disposed) return;
+        selectRenderer();
+        // Keep both the displayed document and its action map while selecting/copying.
+        // Events still update entries; render the latest snapshot once selection is released.
+        if (browser == null && view.hasSelectionOrDrag()) { renderPending = true; return; }
+        renderPending = false;
         var bar = scroll.getVerticalScrollBar();
         boolean follow = bar.getValue() + bar.getVisibleAmount() >= bar.getMaximum() - 40;
         int oldPosition = bar.getValue();
         markdown.reset();
         var appearance = ChatAppearance.getInstance().getState();
+        var font = ChatTypography.font(appearance);
+        if (!font.equals(view.getFont())) view.setFont(font);
         StringBuilder html = new StringBuilder("<html><head><meta charset=\"UTF-8\"><style>")
                 .append(ChatStyles.css(appearance, browser != null)).append("</style></head><body>");
         for (var pair : entries.entrySet()) {
             Entry entry = pair.getValue();
-            if (entry.activity() && !appearance.showActivity) continue;
+            boolean serverRequest = pair.getKey().contains(":server:");
+            if (entry.activity() && !appearance.showActivity && !(serverRequest && !entry.complete())) continue;
             String style = entry.activity() ? "activity" : entry.title().equals("Вы") ? "user" : "assistant";
-            html.append("<div data-entry-id=\"").append(MarkdownRenderer.escape(pair.getKey())).append("\" class=\"card ").append(style).append("\"><div class=\"title\">");
+            // Swing's HTML CSS matcher treats a class attribute as one name.
+            html.append("<div data-entry-id=\"").append(MarkdownRenderer.escape(pair.getKey())).append("\" class=\"")
+                    .append(browser != null ? "card " : "").append(style).append("\"><div class=\"title\">");
             if (entry.activity()) html.append("<a href=\"").append(markdown.action("toggle", pair.getKey())).append("\">")
                     .append(expanded.contains(pair.getKey()) ? "▾ " : "▸ ");
             html.append(MarkdownRenderer.escape(entry.title())).append(entry.complete() ? "" : " · выполняется…");
             if (entry.activity()) html.append("</a>");
             else html.append(" <a class=\"copy\" href=\"").append(markdown.action(entry.artifact().isEmpty() ? "copy" : "copy-artifact", entry.artifact().isEmpty() ? entry.markdown() : entry.artifact())).append("\">Копировать</a>");
+            if (entry.activity() && entry.title().startsWith("Изменения"))
+                html.append(" <a href=\"").append(markdown.action("changes", pair.getKey().split(":", 2)[0])).append("\">Сравнение и откат</a>");
+            if (serverRequest && !entry.complete()) html.append(" <a href=\"").append(markdown.action("server-request", pair.getKey())).append("\">Ответить</a>");
+            if (!entry.imageArtifact().isEmpty()) html.append(" <a href=\"").append(markdown.action("image-artifact", entry.imageArtifact())).append("\">Открыть изображение</a>");
             if (!entry.artifact().isEmpty()) html.append(" <a href=\"").append(markdown.action("artifact", entry.artifact())).append("\">Полный результат</a>");
             html.append("</div>");
             if (style.equals("user")) html.append("<div class=\"usertext\">")
-                    .append(MarkdownRenderer.userText(entry.markdown(), browser != null))
+                    .append(userMessageHtml(entry.markdown()))
                     .append("</div>");
             else if (!entry.activity() || expanded.contains(pair.getKey())) html.append(markdown.render(entry.markdown()));
             else if (!entry.markdown().isBlank()) html.append("<p>").append(MarkdownRenderer.escape(preview(entry.markdown()))).append("</p>");
+            if (!entry.imageArtifact().isEmpty()) html.append(imageHtml(entry.imageArtifact()));
             html.append("</div>");
         }
         html.append("</body></html>");
-        if (browser != null) { browser.update(html.toString(), appearance.autoScroll); return; }
-        view.setText(html.toString());
-        SwingUtilities.invokeLater(() -> { if (!disposed) bar.setValue(appearance.autoScroll && follow ? bar.getMaximum() : oldPosition); });
+        if (browser != null) {
+            try { browser.update(html.toString(), appearance.autoScroll, markdown.actions()); return; }
+            catch (RuntimeException | LinkageError e) { browserUnavailable(); return; }
+        }
+        String nextHtml = html.toString();
+        if (nextHtml.equals(displayedSwingHtml)) return;
+        displayedSwingHtml = nextHtml;
+        int version = ++renderVersion;
+        view.setText(nextHtml);
+        SwingUtilities.invokeLater(() -> {
+            if (!disposed && version == renderVersion && !view.hasSelectionOrDrag())
+                bar.setValue(appearance.autoScroll && follow ? bar.getMaximum() : oldPosition);
+        });
     }
     private void activate(String href) {
-        var action = markdown.actions().get(href);
+        var action = browser == null ? markdown.actions().get(href) : browser.resolveAction(href);
         if (action == null) return;
         switch (action.type()) {
             case "copy" -> { CopyPasteManager.getInstance().setContents(new StringSelection(action.value())); status.accept("Скопировано"); }
             case "toggle" -> { if (!expanded.add(action.value())) expanded.remove(action.value()); render(); }
             case "open" -> open(action.value());
+            case "changes" -> {
+                var runner = project.getService(org.agty.aiassistant.execution.ChatExecutionService.class).runner();
+                var task = runner.taskByRequest(action.value());
+                if (task != null) new ChangesDialog(project, task.directory, runner, task).show();
+                else if (project.getBasePath() != null) new ChangesDialog(project, Path.of(project.getBasePath()), runner, null).show();
+            }
+            case "server-request" -> {
+                int separator = action.value().indexOf(":server:");
+                var runner = project.getService(org.agty.aiassistant.execution.ChatExecutionService.class).runner();
+                var task = runner.taskByRequest(action.value().substring(0, separator));
+                String id = action.value().substring(separator + ":server:".length());
+                if (task == null || !task.active() || !task.pending.containsKey(id)) { status.accept("Запрос больше не ожидает ответа."); return; }
+                var response = ServerRequestDialog.answer(project, task.pending.get(id));
+                if (response != null) {
+                    try { runner.respond(task.session.id, id, response); }
+                    catch (IllegalStateException e) { status.accept(e.getMessage()); }
+                }
+            }
+            case "image-artifact" -> ApplicationManager.getApplication().executeOnPooledThread(() -> {
+                try {
+                    Path path = org.agty.aiassistant.history.MessageArtifacts.getInstance().imagePath(action.value());
+                    ApplicationManager.getApplication().invokeLater(() -> {
+                        if (disposed || project.isDisposed()) return;
+                        var file = LocalFileSystem.getInstance().refreshAndFindFileByNioFile(path);
+                        if (file != null) com.intellij.openapi.application.WriteIntentReadAction.run((Runnable) () -> com.intellij.openapi.fileEditor.FileEditorManager.getInstance(project).openFile(file, true));
+                    });
+                } catch (Exception e) { ApplicationManager.getApplication().invokeLater(() -> status.accept(e.getMessage())); }
+            });
             case "artifact", "copy-artifact" -> ApplicationManager.getApplication().executeOnPooledThread(() -> {
                 try {
                     String full = org.agty.aiassistant.history.MessageArtifacts.getInstance().read(action.value());
@@ -189,7 +319,7 @@ public final class ChatTranscript extends JPanel implements Disposable {
         if (destination.matches("(?i)^https?://.*")) { BrowserUtil.browse(destination); return; }
         try {
             if (project.getBasePath() == null) throw new IllegalArgumentException("Нет каталога проекта.");
-            Path root = Path.of(project.getBasePath());
+            Path root = directory.get();
             SourceLink target = SourceLink.parse(root, destination);
             ApplicationManager.getApplication().executeOnPooledThread(() -> {
                 try {
@@ -216,5 +346,5 @@ public final class ChatTranscript extends JPanel implements Disposable {
             });
         } catch (RuntimeException ex) { status.accept("Не удалось открыть ссылку: " + ex.getMessage()); }
     }
-    @Override public void dispose() { disposed = true; repaintTimer.stop(); ChatAppearance.getInstance().removeListener(appearanceListener); if (browser != null) browser.dispose(); UIManager.removePropertyChangeListener(themeListener); entries.clear(); markdown.reset(); }
+    @Override public void dispose() { imagePreviews.close(); disposed = true; repaintTimer.stop(); stopScaleUpdates.run(); ChatAppearance.getInstance().removeListener(appearanceListener); releaseBrowser(); UIManager.removePropertyChangeListener(themeListener); entries.clear(); markdown.reset(); }
 }

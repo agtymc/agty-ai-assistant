@@ -57,6 +57,10 @@ public final class MarkdownRenderer {
                         }
                     }
                     private void code(HtmlWriter out, String language, String code) {
+                        if (language.equals("diff") || language.equals("patch")) {
+                            out.raw("<div class=\"codehead\">diff <a href=\"" + action("copy", code) + "\">Копировать diff</a></div><div class=\"codeblock\">" + DiffMarkup.render(code) + "</div>");
+                            return;
+                        }
                         out.raw("<div class=\"codehead\">" + escape(language.isBlank() ? "text" : language)
                                 + " &nbsp; <a href=\"" + action("copy", code) + "\">Копировать код</a></div><div class=\"codeblock\"><code>"
                                 + (browser ? highlight.apply(language, code) : codeWhitespace(highlight.apply(language, code))) + "</code></div>");
@@ -90,7 +94,18 @@ public final class MarkdownRenderer {
     }
     static String userText(String text, boolean browser) {
         String escaped = escape(text);
-        return browser ? escaped : codeWhitespace(escaped);
+        if (browser) return escaped;
+        String html = codeWhitespace(escaped);
+        var spaces = java.util.regex.Pattern.compile("(?:&#160;)+").matcher(html);
+        var result = new StringBuilder();
+        while (spaces.find()) {
+            boolean indentation = spaces.start() == 0 || html.regionMatches(spaces.start() - 4, "<br>", 0, 4);
+            String run = spaces.group();
+            // Keep indentation, but allow normal word wrapping at inter-word spaces.
+            spaces.appendReplacement(result, indentation ? run : run.substring(0, run.length() - 6) + " ");
+        }
+        spaces.appendTail(result);
+        return result.toString();
     }
     public static String escape(String text) {
         return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")

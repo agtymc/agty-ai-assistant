@@ -1,50 +1,130 @@
 package org.agty.aiassistant.ui;
 
 import com.google.gson.Gson;
-import com.intellij.openapi.Disposable;
 import com.intellij.openapi.application.ApplicationManager;
+import com.intellij.openapi.application.ModalityState;
 import com.intellij.ui.jcef.*;
 import org.cef.browser.CefBrowser;
 import org.cef.browser.CefFrame;
 import org.cef.handler.CefLoadHandlerAdapter;
+import com.intellij.util.messages.MessageBusConnection;
 import javax.swing.*;
 import java.util.function.Consumer;
 
 /** Local document only: no remote scripts, images, frames or network connections. */
-final class BrowserTranscript implements Disposable {
-    private final JBCefBrowser browser = new JBCefBrowser();
-    private final JBCefJSQuery actions = JBCefJSQuery.create((JBCefBrowserBase) browser);
-    private String latest = "";
-    private boolean follow = true, resetScroll;
+final class BrowserTranscript implements TranscriptBrowser {
+    private final JBCefBrowser browser;
+    private final JBCefJSQuery actions;
+    private final JBCefJSQuery rendered;
+    private final MessageBusConnection health;
+    private final Timer startup;
+    private final Runnable unavailable;
+    private final java.util.concurrent.atomic.AtomicBoolean failed = new java.util.concurrent.atomic.AtomicBoolean();
+    private final BrowserRenderState renders = new BrowserRenderState();
+    private boolean resetScroll;
     private volatile boolean ready, disposed;
-    BrowserTranscript(Consumer<String> activate) {
-        actions.addHandler(value -> {
-            ApplicationManager.getApplication().invokeLater(() -> { if (!disposed) activate.accept(value); });
-            return new JBCefJSQuery.Response("");
-        });
-        browser.getJBCefClient().addLoadHandler(new CefLoadHandlerAdapter() {
-            @Override public void onLoadEnd(CefBrowser b, CefFrame frame, int status) {
-                if (frame.isMain()) ApplicationManager.getApplication().invokeLater(() -> {
-                    if (disposed) return;
-                    ready = true;
-                    browser.getCefBrowser().executeJavaScript("document.addEventListener('click',e=>{const a=e.target.closest('a');if(a){e.preventDefault();const href=a.getAttribute('href');"
-                            + actions.inject("href") + "}});", b.getURL(), 0);
-                    flush();
-                });
-            }
-        }, browser.getCefBrowser());
-        browser.loadHTML("<!doctype html><html><head><meta charset='UTF-8'><meta http-equiv='Content-Security-Policy' content=\"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'none'; connect-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'\"><style id='chat-style'></style></head><body><main id='chat'></main></body></html>");
+    static TranscriptBrowser createIfAvailable(Consumer<String> activate, Runnable failure) {
+        if (ApplicationManager.getApplication().isHeadlessEnvironment()
+                || unhealthy(JBCefHealthMonitor.getInstance().getStatus()) || !JBCefApp.isSupported()) return null;
+        return new BrowserTranscript(activate, false, failure);
     }
-    JComponent component() { return browser.getComponent(); }
-    void update(String html, boolean autoScroll) { latest = html; follow = autoScroll; flush(); }
-    void resetScroll() { resetScroll = true; }
+    private static boolean unhealthy(JBCefHealthMonitor.Status status) {
+        return status != JBCefHealthMonitor.Status.UNKNOWN && status != JBCefHealthMonitor.Status.OK;
+    }
+    BrowserTranscript(Consumer<String> activate) { this(activate, false); }
+    BrowserTranscript(Consumer<String> activate, boolean offscreen) { this(activate, offscreen, () -> {}); }
+    private BrowserTranscript(Consumer<String> activate, boolean offscreen, Runnable failure) {
+        browser = JBCefBrowser.createBuilder().setOffScreenRendering(offscreen).build();
+        try { actions = JBCefJSQuery.create((JBCefBrowserBase) browser); }
+        catch (RuntimeException | LinkageError e) { browser.dispose(); throw e; }
+        try { rendered = JBCefJSQuery.create((JBCefBrowserBase) browser); }
+        catch (RuntimeException | LinkageError e) {
+            try { actions.dispose(); } finally { browser.dispose(); }
+            throw e;
+        }
+        unavailable = () -> {
+            if (failed.compareAndSet(false, true)) onEdt(failure, ModalityState.any());
+        };
+        health = ApplicationManager.getApplication().getMessageBus().connect();
+        startup = new Timer(15000, e -> unavailable.run());
+        startup.setRepeats(false);
+        try {
+            health.subscribe(JBCefHealthMonitor.JBCefHealthCheckTopic.TOPIC, state -> { if (unhealthy(state)) unavailable.run(); });
+            browser.getJBCefClient().addRequestHandler(new RenderProcessFailureHandler(unavailable), browser.getCefBrowser());
+            startup.start();
+            actions.addHandler(value -> {
+                onEdt(() -> activate.accept(value));
+                return new JBCefJSQuery.Response("");
+            });
+            rendered.addHandler(value -> {
+                try {
+                    var acknowledgement = com.google.gson.JsonParser.parseString(value).getAsJsonObject();
+                    long revision = acknowledgement.get("revision").getAsLong();
+                    var keys = new java.util.ArrayList<String>();
+                    for (var key : acknowledgement.getAsJsonArray("visible")) {
+                        if (key.isJsonPrimitive() && key.getAsJsonPrimitive().isString()) keys.add(key.getAsString());
+                    }
+                    onEdt(() -> {
+                        if (renders.acknowledge(revision, keys)) {
+                            startup.stop();
+                            try { flush(); } catch (RuntimeException | LinkageError e) { unavailable.run(); }
+                        }
+                    }, ModalityState.any());
+                } catch (RuntimeException ignored) {
+                    // Missing/invalid acknowledgements expire through the watchdog, without retrying JCEF.
+                }
+                return new JBCefJSQuery.Response("");
+            });
+            browser.getJBCefClient().addLoadHandler(new CefLoadHandlerAdapter() {
+                @Override public void onLoadEnd(CefBrowser b, CefFrame frame, int status) {
+                    if (frame.isMain()) onEdt(() -> {
+                        startup.stop();
+                        ready = true;
+                        try {
+                            browser.getCefBrowser().executeJavaScript("document.addEventListener('click',e=>{const a=e.target.closest('a');if(a){e.preventDefault();const href=a.getAttribute('href');"
+                                    + actions.inject("href") + "}});", b.getURL(), 0);
+                            flush();
+                        } catch (RuntimeException | LinkageError e) { unavailable.run(); }
+                    }, ModalityState.any());
+                }
+            }, browser.getCefBrowser());
+            browser.loadHTML("<!doctype html><html><head><meta charset='UTF-8'><meta http-equiv='Content-Security-Policy' content=\"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; connect-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'\"><style id='chat-style'></style></head><body><main id='chat'></main></body></html>");
+        } catch (RuntimeException | LinkageError e) { dispose(); throw e; }
+    }
+    public JComponent component() { return browser.getComponent(); }
+    public void update(String html, boolean autoScroll) { update(html, autoScroll, java.util.Map.of()); }
+    public void update(String html, boolean autoScroll, java.util.Map<String, MarkdownRenderer.Action> actionMap) {
+        renders.update(html, autoScroll, actionMap); flush();
+    }
+    public MarkdownRenderer.Action resolveAction(String href) { return renders.resolve(href); }
+    public void resetScroll() {
+        renders.reset(); resetScroll = true;
+        if (ready && !disposed) {
+            startup.stop();
+            try {
+                browser.getCefBrowser().executeJavaScript(
+                        "window.agtyDeferred=new Map();getSelection().removeAllRanges();document.getElementById('chat').replaceChildren();",
+                        browser.getCefBrowser().getURL(), 0);
+            } catch (RuntimeException | LinkageError e) { unavailable.run(); }
+        }
+    }
+    private void onEdt(Runnable action) {
+        onEdt(action, ModalityState.nonModal());
+    }
+    private void onEdt(Runnable action, ModalityState modality) {
+        var application = ApplicationManager.getApplication();
+        if (disposed || application == null || application.isDisposed()) return;
+        application.invokeLater(() -> { if (!disposed && !application.isDisposed()) action.run(); }, modality);
+    }
     private void flush() {
-        if (!ready || disposed || latest.isEmpty()) return;
+        if (!ready || disposed) return;
+        var frame = renders.begin();
+        if (frame == null) return;
         String script = "(()=>{const root=document.scrollingElement;const old=root.scrollTop;const bottom=root.scrollHeight-old-innerHeight<60;"
-                + "const doc=new DOMParser().parseFromString(" + new Gson().toJson(latest) + ",'text/html');"
+                + "const doc=new DOMParser().parseFromString(" + new Gson().toJson(frame.html()) + ",'text/html');"
                 + "const style=document.getElementById('chat-style');const css=doc.querySelector('style').textContent;if(style.textContent!==css)style.textContent=css;"
                 + "const chat=document.getElementById('chat');const existing=new Map([...chat.children].map(n=>[n.dataset.entryId,n]));"
-                + "const selected=n=>{const s=getSelection();return s&&!s.isCollapsed&&s.rangeCount&&n.contains(s.getRangeAt(0).commonAncestorContainer);};"
+                + "const selected=n=>{const s=getSelection();if(!s||s.isCollapsed)return false;for(let i=0;i<s.rangeCount;i++){if(s.getRangeAt(i).intersectsNode(n))return true;}return false;};"
                 + "window.agtyDeferred=window.agtyDeferred||new Map();let cursor=chat.firstElementChild;"
                 + "for(const fresh of doc.body.children){const id=fresh.dataset.entryId;let node=existing.get(id);existing.delete(id);"
                 + "if(!node){node=document.importNode(fresh,true);}else if(node.outerHTML!==fresh.outerHTML){"
@@ -54,9 +134,17 @@ final class BrowserTranscript implements Disposable {
                 + "if(!window.agtySelectionListener){window.agtySelectionListener=true;document.addEventListener('selectionchange',()=>{"
                 + "if(!getSelection().isCollapsed)return;for(const [id,html] of window.agtyDeferred){const node=[...chat.children].find(n=>n.dataset.entryId===id);"
                 + "if(node){if(html===null)node.remove();else{const box=document.createElement('div');box.innerHTML=html;node.replaceWith(box.firstElementChild);}}}window.agtyDeferred.clear();});}"
-                + "root.scrollTop=" + (resetScroll ? "root.scrollHeight" : "(" + follow + "&&bottom)?root.scrollHeight:old") + ";})();";
+                + "root.scrollTop=" + (resetScroll ? "root.scrollHeight" : "(" + frame.follow() + "&&bottom)?root.scrollHeight:old") + ";"
+                + rendered.inject("JSON.stringify({revision:" + frame.id() + ",visible:[...chat.querySelectorAll('a[href]')].map(a=>a.getAttribute('href'))})")
+                + "})();";
         resetScroll = false;
+        startup.restart();
         browser.getCefBrowser().executeJavaScript(script, browser.getCefBrowser().getURL(), 0);
     }
-    @Override public void dispose() { disposed = true; actions.dispose(); browser.dispose(); }
+    @Override public void dispose() {
+        if (disposed) return;
+        disposed = true; startup.stop(); renders.reset();
+        try { health.disconnect(); }
+        finally { try { rendered.dispose(); } finally { try { actions.dispose(); } finally { browser.dispose(); } } }
+    }
 }

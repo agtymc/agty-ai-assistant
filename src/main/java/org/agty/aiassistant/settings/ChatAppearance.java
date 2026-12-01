@@ -11,6 +11,8 @@ public final class ChatAppearance implements PersistentStateComponent<ChatAppear
     public static final class Data {
         public String font = "SansSerif", codeFont = "JetBrains Mono";
         public int fontSize = 14, activitySize = 14, codeSize = 13, spacing = 18, inputRows = 2;
+        // Swing avoids starting a Chromium GPU process in each IDE instance.
+        public boolean useJcef = false;
         public boolean ideColors = true, wrapCode = true, autoScroll = true, showActivity = true;
         public String background = "#1e1f22", foreground = "#dfe1e5", userBackground = "#34363c", accent = "#8cb4ff";
     }

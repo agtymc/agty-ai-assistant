@@ -12,6 +12,7 @@ public final class ChatAppearanceConfigurable implements Configurable {
     private final JSpinner fontSize = number(14, 10, 28), activitySize = number(14, 10, 28), codeSize = number(13, 10, 28), spacing = number(18, 4, 40), rows = number(2, 2, 12);
     private final JCheckBox ideColors = new JCheckBox("Использовать цвета темы IDE"), wrap = new JCheckBox("Переносить длинные строки кода"),
             autoScroll = new JCheckBox("Прокручивать новые ответы, если открыт конец чата"), activity = new JCheckBox("Показывать ход работы");
+    private final JCheckBox useJcef = new JCheckBox("Использовать JCEF для чата (требует стабильного GPU-процесса IDE)");
     private final JTextField background = new JTextField(9), foreground = new JTextField(9), userBackground = new JTextField(9), accent = new JTextField(9);
     private static JSpinner number(int value, int min, int max) { return new JSpinner(new SpinnerNumberModel(value, min, max, 1)); }
     @Override public String getDisplayName() { return "Оформление чата"; }
@@ -28,6 +29,7 @@ public final class ChatAppearanceConfigurable implements Configurable {
                 .addLabeledComponent("Текст:", color(foreground)).addLabeledComponent("Фон сообщения пользователя:", color(userBackground))
                 .addLabeledComponent("Ссылки и акценты:", color(accent))
                 .addComponent(new JLabel("Свои цвета применяются, когда отключены цвета темы IDE. Подсветка кода — из схемы редактора."))
+                .addComponent(useJcef).addComponent(new JLabel("По умолчанию используется Swing. Настройка не меняет GPU и браузеры других плагинов."))
                 .addComponent(wrap).addComponent(autoScroll).addComponent(activity).addComponent(defaults)
                 .addComponentFillVertically(new JPanel(), 0).getPanel();
         reset(); return panel;
@@ -47,12 +49,14 @@ public final class ChatAppearanceConfigurable implements Configurable {
         d.font = String.valueOf(font.getSelectedItem()); d.codeFont = String.valueOf(codeFont.getSelectedItem());
         d.fontSize = (int) fontSize.getValue(); d.activitySize = (int) activitySize.getValue(); d.codeSize = (int) codeSize.getValue();
         d.spacing = (int) spacing.getValue(); d.inputRows = (int) rows.getValue();
+        d.useJcef = useJcef.isSelected();
         d.ideColors = ideColors.isSelected(); d.wrapCode = wrap.isSelected(); d.autoScroll = autoScroll.isSelected(); d.showActivity = activity.isSelected();
         d.background = background.getText().trim(); d.foreground = foreground.getText().trim();
         d.userBackground = userBackground.getText().trim(); d.accent = accent.getText().trim(); return d;
     }
     private void display(ChatAppearance.Data d) {
         font.setSelectedItem(d.font); codeFont.setSelectedItem(d.codeFont); fontSize.setValue(d.fontSize); activitySize.setValue(d.activitySize); codeSize.setValue(d.codeSize);
+        useJcef.setSelected(d.useJcef);
         spacing.setValue(d.spacing); rows.setValue(d.inputRows); ideColors.setSelected(d.ideColors); wrap.setSelected(d.wrapCode);
         autoScroll.setSelected(d.autoScroll); activity.setSelected(d.showActivity); background.setText(d.background);
         foreground.setText(d.foreground); userBackground.setText(d.userBackground); accent.setText(d.accent);

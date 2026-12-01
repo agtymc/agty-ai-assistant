@@ -1,6 +1,6 @@
 package org.agty.aiassistant.actions;
 
-import com.intellij.openapi.actionSystem.AnAction;
+import com.intellij.openapi.project.DumbAwareAction;
 import com.intellij.openapi.actionSystem.AnActionEvent;
 import com.intellij.openapi.actionSystem.CommonDataKeys;
 import com.intellij.openapi.editor.Editor;
@@ -16,7 +16,8 @@ import org.jetbrains.annotations.NotNull;
 
 import java.nio.file.Path;
 
-abstract class EditorContextAction extends AnAction {
+// These actions collect document text, without querying PSI indexes.
+abstract class EditorContextAction extends DumbAwareAction {
     private static final String TOOL_WINDOW_ID = "AGTY AI Assistant";
 
     @Override public void update(@NotNull AnActionEvent event) {

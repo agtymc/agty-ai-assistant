@@ -13,8 +13,94 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.junit.jupiter.api.Assertions.*;
 
 class ChatRenderingTest {
+    @Test void delayedContextFromAnotherChatCannotOverwriteSameNamedFileContext() throws Exception {
+        SwingUtilities.invokeAndWait(() -> {
+            var store = com.intellij.openapi.application.ApplicationManager.getApplication().getService(org.agty.aiassistant.chat.ChatSessions.class);
+            var previous = store.getState().projects.remove(projectKey());
+            var panel = new AiAssistantChatPanel(project, () -> { throw new AssertionError("No model call"); });
+            try {
+                var sessions = store.project(projectKey()); var first = sessions.current(); var second = sessions.create();
+                panel.selectSessionById(second.id);
+                var own = new org.agty.aiassistant.context.ContextItem("Git diff", "same.txt", 0, 0, "second chat data");
+                panel.addCollectedContext(second, new org.agty.aiassistant.context.CollectedContext(java.util.List.of(own), java.util.List.of()));
+                var stale = new org.agty.aiassistant.context.ContextItem("Git diff", "same.txt", 0, 0, "private first chat data");
+                panel.addCollectedContext(first, new org.agty.aiassistant.context.CollectedContext(java.util.List.of(stale), java.util.List.of()));
+                assertEquals(1, second.contextSources.size());
+                assertEquals("second chat data", second.contextSources.getFirst().text);
+                var staged = new org.agty.aiassistant.context.ContextItem("Git diff staged", "same.txt", 0, 0, "staged second chat data");
+                panel.addCollectedContext(second, new org.agty.aiassistant.context.CollectedContext(java.util.List.of(staged), java.util.List.of()));
+                assertEquals(2, second.contextSources.size(), "Distinct staged/unstaged sources for the same path must coexist");
+            } finally {
+                panel.dispose(); store.getState().projects.remove(projectKey());
+                if (previous != null) store.getState().projects.put(projectKey(), previous);
+            }
+        });
+    }
     private static String projectKey() {
         return org.agty.aiassistant.chat.ProjectIdentity.getInstance(project).stableId(project);
+    }
+    @Test void writerRejectionRestoresComposerWithoutReplacingNewDraftOrRestoringClearedText() throws Exception {
+        checkWriterDraftRecovery(false, "");
+        checkWriterDraftRecovery(false, "new unsent text");
+    }
+    @Test void backgroundWriterRejectionDoesNotOverwriteSelectedChatsComposer() throws Exception {
+        checkWriterDraftRecovery(true, "other chat draft");
+    }
+    private void checkWriterDraftRecovery(boolean background, String newerDraft) throws Exception {
+        var directory = java.nio.file.Files.createTempDirectory("agty-writer-draft-test");
+        var release = new java.util.concurrent.CountDownLatch(1);
+        var finished = new java.util.concurrent.CountDownLatch(1);
+        var panelRef = new AtomicReference<AiAssistantChatPanel>();
+        var firstRef = new AtomicReference<org.agty.aiassistant.chat.ChatSessions.Session>();
+        var secondRef = new AtomicReference<org.agty.aiassistant.chat.ChatSessions.Session>();
+        var previous = new AtomicReference<org.agty.aiassistant.chat.ChatSessions.ProjectSessions>();
+        var runner = project.getService(org.agty.aiassistant.execution.ChatExecutionService.class).runner();
+        var subscription = runner.subscribe(task -> { if (task.session == firstRef.get() && !task.active()) finished.countDown(); });
+        try {
+            SwingUtilities.invokeAndWait(() -> {
+                var store = com.intellij.openapi.application.ApplicationManager.getApplication().getService(org.agty.aiassistant.chat.ChatSessions.class);
+                previous.set(store.getState().projects.remove(projectKey()));
+                var panel = new AiAssistantChatPanel(project, () -> { throw new AssertionError("No real Codex call"); }); panelRef.set(panel);
+                var sessions = store.project(projectKey()); var first = sessions.current(); firstRef.set(first);
+                var input = component(panel, ChatComposerInput.class); input.setText("original question");
+                var request = new org.agty.aiassistant.chat.ChatProvider.Request() {
+                    public void run(java.nio.file.Path path, String prompt, java.util.function.Consumer<ChatEvent> events) throws Exception {
+                        release.await(); throw new org.agty.aiassistant.core.ThreadWriterBusyException("019e309f-5fe7-7a93-90d0-ce794686cdfd");
+                    }
+                    public void cancel() { release.countDown(); }
+                };
+                try { runner.start(first, request, directory, "automatic private context\noriginal question", "original question", "Fixture", false); }
+                catch (Exception e) { throw new AssertionError(e); }
+                input.setText("");
+                var second = sessions.create(); secondRef.set(second);
+                if (background) panel.selectSessionById(second.id);
+                input.setText(newerDraft);
+            });
+            release.countDown(); assertTrue(finished.await(5, java.util.concurrent.TimeUnit.SECONDS));
+            SwingUtilities.invokeAndWait(() -> {
+                var panel = panelRef.get(); var input = component(panel, ChatComposerInput.class);
+                assertEquals(newerDraft.isEmpty() ? "original question" : newerDraft, input.getText());
+                var first = firstRef.get();
+                assertEquals(background || newerDraft.isEmpty() ? "original question" : newerDraft, first.draft);
+                assertTrue(first.messages.stream().anyMatch(m -> m.markdown.equals("original question")));
+                if (background) panel.selectSessionById(first.id);
+                assertEquals(first.draft, input.getText());
+                input.setText("");
+                panel.selectSessionById(secondRef.get().id); panel.selectSessionById(first.id);
+                assertEquals("", input.getText(), "A deliberately cleared recovered draft must stay empty after another view update");
+                assertEquals("", first.draft);
+                if (background) assertEquals(newerDraft, secondRef.get().draft);
+            });
+        } finally {
+            release.countDown(); finished.await(5, java.util.concurrent.TimeUnit.SECONDS); subscription.close();
+            SwingUtilities.invokeAndWait(() -> {
+                if (panelRef.get() != null) panelRef.get().dispose();
+                var store = com.intellij.openapi.application.ApplicationManager.getApplication().getService(org.agty.aiassistant.chat.ChatSessions.class);
+                store.getState().projects.remove(projectKey());
+                if (previous.get() != null) store.getState().projects.put(projectKey(), previous.get());
+            });
+            java.nio.file.Files.deleteIfExists(directory);
+        }
     }
     @Test void backgroundTaskSurvivesChatSwitchAndPanelReopen() throws Exception {
         var directory = java.nio.file.Files.createTempDirectory("agty-background-test");
@@ -48,7 +134,7 @@ class ChatRenderingTest {
             SwingUtilities.invokeAndWait(() -> {
                 assertTrue(sessionRef.get().messages.stream().anyMatch(m -> m.markdown.equals("isolated answer")));
                 panelRef.get().selectSessionById(sessionRef.get().id);
-                assertTrue(component(panelRef.get(), JTextArea.class).getText().isEmpty());
+                assertTrue(component(panelRef.get(), ChatComposerInput.class).getText().isEmpty());
             });
         } finally {
             release.countDown(); subscription.close();
@@ -61,16 +147,60 @@ class ChatRenderingTest {
             java.nio.file.Files.deleteIfExists(directory);
         }
     }
+    @Test void externalVfsReloadDoesNotBecomeUserEditButTypingStillDisablesRollback() throws Exception {
+        var root = java.nio.file.Files.createTempDirectory("agty-editor-tracking"); var path = root.resolve("file.txt");
+        java.nio.file.Files.writeString(path, "disk old\n");
+        var runner = project.getService(org.agty.aiassistant.execution.ChatExecutionService.class).runner();
+        var session = new org.agty.aiassistant.chat.ChatSessions.Session();
+        var entered = new java.util.concurrent.CountDownLatch(1); var release = new java.util.concurrent.CountDownLatch(1);
+        var done = new java.util.concurrent.CountDownLatch(1);
+        var document = new AtomicReference<com.intellij.openapi.editor.Document>();
+        var taskRef = new AtomicReference<org.agty.aiassistant.execution.TaskRunner.Task>();
+        var subscription = runner.subscribe(task -> { if (task.session == session && !task.active()) done.countDown(); });
+        try {
+            com.intellij.testFramework.EdtTestUtil.runInEdtAndWait(() -> {
+                var file = com.intellij.openapi.vfs.LocalFileSystem.getInstance().refreshAndFindFileByNioFile(path);
+                assertNotNull(file);
+                com.intellij.openapi.application.ReadAction.run(() -> document.set(com.intellij.openapi.fileEditor.FileDocumentManager.getInstance().getDocument(file)));
+                assertNotNull(document.get(), "Expected a text document: " + file.getFileType().getName());
+                com.intellij.openapi.command.WriteCommandAction.runWriteCommandAction(project, () -> document.get().setText("original\n"));
+                try { taskRef.set(runner.start(session, new org.agty.aiassistant.chat.ChatProvider.Request() {
+                    public void run(java.nio.file.Path directory, String prompt, java.util.function.Consumer<ChatEvent> events) throws Exception { entered.countDown(); release.await(); }
+                    public void cancel() { release.countDown(); }
+                }, root, "", "test", "Fixture", true)); } catch (Exception e) { throw new AssertionError(e); }
+            });
+            assertTrue(entered.await(5, java.util.concurrent.TimeUnit.SECONDS), taskRef.get().status);
+            assertEquals("original\n", java.nio.file.Files.readString(path), "Preflight must save the actual cwd document before capturing its base");
+            java.nio.file.Files.writeString(path, "agent\n");
+            com.intellij.testFramework.EdtTestUtil.runInEdtAndWait(() -> com.intellij.openapi.application.WriteAction.run(() -> {
+                var file = com.intellij.openapi.vfs.LocalFileSystem.getInstance().refreshAndFindFileByNioFile(path);
+                assertNotNull(file); file.refresh(false, false);
+                com.intellij.openapi.fileEditor.FileDocumentManager.getInstance().reloadFromDisk(document.get());
+            }));
+            assertEquals("agent\n", document.get().getText());
+            var item = com.google.gson.JsonParser.parseString("""
+                {"changes":[{"path":"file.txt","kind":{"type":"update"},"diff":"@@ -1 +1 @@\\n-original\\n+agent\\n"}]}
+                """).getAsJsonObject();
+            var snapshot = taskRef.get().workspace; snapshot.report("change", item); snapshot.finish();
+            assertTrue(snapshot.changes().getFirst().proven(), "VFS reload must preserve proven native changes");
+            com.intellij.testFramework.EdtTestUtil.runInEdtAndWait(() -> com.intellij.openapi.command.WriteCommandAction.runWriteCommandAction(project, () -> document.get().insertString(0, "user ")));
+            snapshot.finish(); assertFalse(snapshot.changes().getFirst().proven());
+        } finally {
+            release.countDown(); done.await(5, java.util.concurrent.TimeUnit.SECONDS); subscription.close();
+            if (document.get() != null) com.intellij.testFramework.EdtTestUtil.runInEdtAndWait(() -> com.intellij.openapi.application.WriteAction.run(() -> com.intellij.openapi.fileEditor.FileDocumentManager.getInstance().reloadFromDisk(document.get())));
+            java.nio.file.Files.deleteIfExists(path); java.nio.file.Files.deleteIfExists(root);
+        }
+    }
     @Test void composerFits320PixelsAndPreservesUnknownCommandDraft() throws Exception {
         SwingUtilities.invokeAndWait(() -> {
             var panel = new AiAssistantChatPanel(project, () -> { throw new AssertionError("No model call"); });
             try {
                 panel.setSize(320, 720); layoutTree(panel);
-                var input = component(panel, JTextArea.class);
+                var input = component(panel, ChatComposerInput.class);
                 input.setText("/not-a-command keep this draft");
                 input.getActionMap().get("send-message").actionPerformed(new java.awt.event.ActionEvent(input, 0, ""));
                 assertEquals("/not-a-command keep this draft", input.getText());
-                assertTrue(named(panel, "request-options").getWidth() <= 320);
+                assertTrue(named(panel, "composer-footer").getWidth() <= 320);
                 assertTrue(named(panel, "chat-composer").getWidth() <= 320);
                 var image = new java.awt.image.BufferedImage(320, 720, java.awt.image.BufferedImage.TYPE_INT_RGB);
                 var graphics = image.createGraphics(); panel.paint(graphics); graphics.dispose();
@@ -82,6 +212,124 @@ class ChatRenderingTest {
             } finally { panel.dispose(); }
         });
     }
+    @Test void compactControlsStayInsideLogicalWidthsAtAllSupportedScales() throws Exception {
+        SwingUtilities.invokeAndWait(() -> {
+            float previous = com.intellij.ui.scale.JBUIScale.scale(1f);
+            var previousLaf = UIManager.getLookAndFeel();
+            var store = com.intellij.openapi.application.ApplicationManager.getApplication().getService(org.agty.aiassistant.chat.ChatSessions.class);
+            var previousSessions = store.getState().projects.remove(projectKey());
+            try {
+                var session = store.project(projectKey()).current();
+                session.historyCursor = "older";
+                session.lastSuccessfulTaskMillis = 73_000;
+                session.totalTaskMillis = 1_027_000;
+                for (String theme : new String[]{"light", "dark"}) {
+                    try { UIManager.setLookAndFeel(theme.equals("dark") ? new com.intellij.ide.ui.laf.darcula.DarculaLaf() : new javax.swing.plaf.metal.MetalLookAndFeel()); }
+                    catch (UnsupportedLookAndFeelException e) { throw new AssertionError(e); }
+                    for (float scale : new float[]{1f, 1.5f, 2f}) {
+                        com.intellij.ui.scale.JBUIScale.setUserScaleFactor(scale);
+                        for (int width : new int[]{320, 360, 480}) {
+                            var panel = new AiAssistantChatPanel(project, () -> { throw new AssertionError("No request expected"); });
+                            try {
+                                var fixtureModel = new org.agty.aiassistant.core.CodexModels.Model("fixture-sol", "fixture-sol", "GPT-6.1 Sol",
+                                        java.util.List.of(new org.agty.aiassistant.core.CodexModels.Effort("medium", "Fixture reasoning level")), "medium");
+                                panel.updateModels(java.util.List.of(fixtureModel));
+                                ((JComboBox<?>) named(panel, "model-picker")).setSelectedItem(fixtureModel);
+                                panel.selectSessionById(session.id);
+                                component(panel, ChatComposerInput.class).setText("Объясни, как устроен этот проект");
+                                ((JButton) named(panel, "session-menu")).setText("Очень длинное название задачи с путём src/main/java/example/LongName.java");
+                                scaleFonts(panel, scale);
+                                int pixels = Math.round(width * scale), height = Math.round(720 * scale);
+                                panel.setSize(pixels, height); layoutTree(panel);
+                                if (theme.equals("dark")) {
+                                    assertEquals("Codex", paintedComboText((JComboBox<?>) named(panel, "llm-picker")), "Provider at " + width + "/" + scale);
+                                    assertEquals("medium", paintedComboText((JComboBox<?>) named(panel, "reasoning-effort")), "Effort at " + width + "/" + scale);
+                                    String modelText = paintedComboText((JComboBox<?>) named(panel, "model-picker"));
+                                    assertTrue(modelText.startsWith("GPT") && modelText.contains("Sol"), "Model at " + width + "/" + scale + ": " + modelText);
+                                }
+                                for (String name : java.util.List.of("session-menu", "older-history", "chat-status", "total-task-time", "composer-footer", "llm-picker", "model-picker", "reasoning-effort", "submit-or-stop", "add-context", "context-preview")) {
+                                    var control = named(panel, name); assertNotNull(control, name);
+                                    var bounds = SwingUtilities.convertRectangle(control.getParent(), control.getBounds(), panel);
+                                    assertTrue(bounds.x >= 0 && bounds.x + bounds.width <= pixels, name + " at " + width + "/" + scale);
+                                    assertTrue(bounds.width > 0 && bounds.height > 0, name);
+                                }
+                                var header = named(panel, "session-menu").getParent();
+                                var older = (JButton) named(panel, "older-history");
+                                assertTrue(older.isVisible() && SwingUtilities.isDescendingFrom(older, header));
+                                assertEquals("Загрузить предыдущие сообщения", older.getAccessibleContext().getAccessibleName());
+                                assertEquals("Готово · 1 мин 13 с", ((JLabel) named(panel, "chat-status")).getText());
+                                assertEquals("Всего 17 мин 7 с", ((JLabel) named(panel, "total-task-time")).getText());
+                                var composerToolbar = (Container) named(panel, "composer-toolbar");
+                                assertEquals(8, composerToolbar.getComponentCount());
+                                assertSame(named(panel, "image-attachments"), composerToolbar.getComponent(6));
+                                assertSame(named(panel, "status-command"), composerToolbar.getComponent(7));
+                                for (var control : composerToolbar.getComponents()) {
+                                    assertTrue(control.getY() >= 0 && control.getY() + control.getHeight() <= composerToolbar.getHeight(),
+                                            control.getName() + " is clipped vertically at " + width + "/" + scale);
+                                    var button = (AbstractButton) control;
+                                    if ("status-command".equals(button.getName())) {
+                                        assertEquals("/s", button.getText());
+                                    } else {
+                                        assertEquals("", button.getText());
+                                        assertNotNull(button.getIcon());
+                                    }
+                                    assertNotNull(button.getToolTipText());
+                                }
+                                var image = new java.awt.image.BufferedImage(pixels, height, java.awt.image.BufferedImage.TYPE_INT_RGB);
+                                var graphics = image.createGraphics(); panel.paint(graphics); graphics.dispose();
+                                try {
+                                    var path = java.nio.file.Path.of("build/reports/screenshots/" + theme + "-" + width + "-" + Math.round(scale * 100) + ".png");
+                                    java.nio.file.Files.createDirectories(path.getParent()); javax.imageio.ImageIO.write(image, "png", path.toFile());
+                                    var composer = named(panel, "chat-composer");
+                                    var composerImage = new java.awt.image.BufferedImage(composer.getWidth(), composer.getHeight(), java.awt.image.BufferedImage.TYPE_INT_RGB);
+                                    var composerGraphics = composerImage.createGraphics();
+                                    try { composer.paint(composerGraphics); } finally { composerGraphics.dispose(); }
+                                    javax.imageio.ImageIO.write(composerImage, "png", path.resolveSibling("composer-" + path.getFileName()).toFile());
+                                } catch (java.io.IOException e) { throw new AssertionError(e); }
+                            } finally { panel.dispose(); }
+                        }
+                    }
+                }
+            } finally {
+                store.getState().projects.remove(projectKey());
+                if (previousSessions != null) store.getState().projects.put(projectKey(), previousSessions);
+                com.intellij.ui.scale.JBUIScale.setUserScaleFactor(previous);
+                try { UIManager.setLookAndFeel(previousLaf); } catch (UnsupportedLookAndFeelException e) { throw new AssertionError(e); }
+            }
+        });
+    }
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private static String paintedComboText(JComboBox<?> combo) {
+        var label = (JLabel) ((ListCellRenderer) combo.getRenderer()).getListCellRendererComponent(
+                new JList<>(), combo.getSelectedItem(), -1, false, false);
+        var original = label.getUI();
+        String[] painted = {null};
+        label.setUI(new javax.swing.plaf.basic.BasicLabelUI() {
+            @Override public void paint(java.awt.Graphics graphics, JComponent component) {
+                var insets = label.getInsets();
+                var bounds = new java.awt.Rectangle(insets.left, insets.top,
+                        label.getWidth() - insets.left - insets.right, label.getHeight() - insets.top - insets.bottom);
+                painted[0] = SwingUtilities.layoutCompoundLabel(label, graphics.getFontMetrics(label.getFont()),
+                        label.getText(), label.getIcon(), label.getVerticalAlignment(), label.getHorizontalAlignment(),
+                        label.getVerticalTextPosition(), label.getHorizontalTextPosition(), bounds,
+                        new java.awt.Rectangle(), new java.awt.Rectangle(), label.getIconTextGap());
+                original.paint(graphics, component);
+            }
+        });
+        var image = new java.awt.image.BufferedImage(combo.getWidth(), combo.getHeight(), java.awt.image.BufferedImage.TYPE_INT_ARGB);
+        var graphics = image.createGraphics();
+        try { combo.paint(graphics); }
+        finally { graphics.dispose(); label.setUI(original); }
+        return painted[0];
+    }
+
+    private static void scaleFonts(Component component, float scale) {
+        // Chat text has its own production scale handling; only simulate scaling
+        // the remaining look-and-feel fonts in this headless width test.
+        if (component instanceof ChatTranscript || component instanceof ChatComposerInput || "chat-composer".equals(component.getName())) return;
+        if (component.getFont() != null) component.setFont(component.getFont().deriveFont(component.getFont().getSize2D() * scale));
+        if (component instanceof Container container) for (Component child : container.getComponents()) scaleFonts(child, scale);
+    }
     @Test void statusButtonRunsCommandAndStatusIsBelowChat() throws Exception {
         AtomicReference<Throwable> failure = new AtomicReference<>();
         SwingUtilities.invokeAndWait(() -> {
@@ -90,7 +338,7 @@ class ChatRenderingTest {
             AiAssistantChatPanel panel = null;
             try {
                 panel = new AiAssistantChatPanel(project, () -> { throw new AssertionError("No request expected"); });
-                panel.executeCommand(new org.agty.aiassistant.chat.SlashCommands.Invocation("/status", ""));
+                ((JButton) named(panel, "status-command")).doClick();
                 assertTrue(store.project(projectKey()).current().messages.stream().anyMatch(m -> m.title.startsWith("/status")));
                 assertNotNull(named(panel, "chat-status-bar"));
                 assertSame(named(panel, "chat-status-bar"), named(panel, "chat-status").getParent());
@@ -113,7 +361,7 @@ class ChatRenderingTest {
                 var session = store.project(projectKey()).current();
                 session.promptHistory.add("предыдущий запрос");
                 panel = new AiAssistantChatPanel(project, () -> { throw new AssertionError("No request expected"); });
-                JTextArea input = component(panel, JTextArea.class);
+                ChatComposerInput input = component(panel, ChatComposerInput.class);
                 KeyStroke up = KeyStroke.getKeyStroke("UP");
                 input.setText("текущий\nтекст");
                 assertNotEquals("previous-prompt", input.getInputMap().get(up));
@@ -139,6 +387,9 @@ class ChatRenderingTest {
     }
     private static Project project;
     @BeforeAll static void setup() throws Exception {
+        // Headless tests otherwise cache EmptyIcon placeholders in AllIcons.
+        com.intellij.ui.IconManager.Companion.activate(new com.intellij.ui.icons.CoreIconManager());
+        com.intellij.openapi.util.IconLoader.activate();
         TestApplicationManager.getInstance();
         SwingUtilities.invokeAndWait(() -> project = ProjectManager.getInstance().getDefaultProject());
         PlatformTestUtil.waitForAllBackgroundActivityToCalmDown();
@@ -220,11 +471,11 @@ class ChatRenderingTest {
             AiAssistantChatPanel panel = null;
             try {
                 panel = new AiAssistantChatPanel(project, () -> { throw new AssertionError("No model needed"); });
-                JTextArea input = component(panel, JTextArea.class);
+                ChatComposerInput input = component(panel, ChatComposerInput.class);
 
                 input.setText("first draft");
                 assertTrue(store.project(projectKey()).current().title.startsWith("first draft"));
-                input.append(" updated");
+                input.setCaretPosition(input.getDocument().getLength()); input.replaceSelection(" updated");
                 assertTrue(store.project(projectKey()).current().title.startsWith("first draft updated"));
                 menuItem(panel.sessionMenu(), "+ Новый чат").doClick();
                 assertEquals(2, store.project(projectKey()).sessions.size());
@@ -237,7 +488,7 @@ class ChatRenderingTest {
                 panel.dispose();
                 panel = new AiAssistantChatPanel(project, () -> { throw new AssertionError("No model needed"); });
                 assertEquals(store.project(projectKey()).sessions.get(1).id, store.project(projectKey()).selected);
-                assertEquals("second draft", component(panel, JTextArea.class).getText());
+                assertEquals("second draft", component(panel, ChatComposerInput.class).getText());
             } catch (Throwable e) { failure.set(e); }
             finally {
                 if (panel != null) panel.dispose();
@@ -259,7 +510,7 @@ class ChatRenderingTest {
             AiAssistantChatPanel panel = null;
             try {
                 panel = new AiAssistantChatPanel(project, () -> { throw new AssertionError("A slash command must not instantiate a model"); });
-                var input = component(panel, JTextArea.class);
+                var input = component(panel, ChatComposerInput.class);
                 for (String command : java.util.List.of("/status", "/help", "/unknown", "/permissions workspace-write")) {
                     input.setText(command);
                     input.getActionMap().get("send-message").actionPerformed(new java.awt.event.ActionEvent(input, 0, ""));
@@ -272,11 +523,13 @@ class ChatRenderingTest {
                 assertTrue(state.current().messages.stream().anyMatch(m -> m.title.startsWith("/status")));
                 panel.dispose(); panel = new AiAssistantChatPanel(project, () -> { throw new AssertionError(); });
                 assertTrue(((JToggleButton) named(panel, "access-mode")).isSelected());
-                assertEquals("Редактирование", ((JToggleButton) named(panel, "access-mode")).getText());
+                assertNotNull(((JToggleButton) named(panel, "access-mode")).getIcon());
                 panel.executeCommand(new org.agty.aiassistant.chat.SlashCommands.Invocation("/permissions", "read-only"));
                 assertFalse(state.writeAccess);
                 var access = (JToggleButton) named(panel, "access-mode");
-                assertEquals("Только чтение", access.getText());
+                assertEquals("", access.getText());
+                assertFalse(access.isSelected());
+                assertTrue(access.getToolTipText().contains("Только чтение"));
                 access.doClick(); assertTrue(state.writeAccess);
                 access.doClick(); assertFalse(state.writeAccess);
             } catch (Throwable e) { failure.set(e); }
@@ -302,7 +555,7 @@ class ChatRenderingTest {
             AiAssistantChatPanel panel = null;
             try {
                 panel = new AiAssistantChatPanel(project, () -> { throw new AssertionError("No request expected"); });
-                var input = component(panel, JTextArea.class);
+                var input = component(panel, ChatComposerInput.class);
                 var initial = store.project(projectKey()).current();
                 input.setText("/help");
                 input.getActionMap().get("send-message").actionPerformed(new java.awt.event.ActionEvent(input, 0, ""));
@@ -358,7 +611,7 @@ class ChatRenderingTest {
                     new org.agty.aiassistant.chat.ChatProviderRegistry.Choice("test-llm", "Test LLM", () -> { throw new AssertionError("No request expected"); }));
             try {
                 panel = new AiAssistantChatPanel(project, choices, false);
-                JTextArea input = component(panel, JTextArea.class);
+                ChatComposerInput input = component(panel, ChatComposerInput.class);
                 JComboBox<?> picker = (JComboBox<?>) named(panel, "llm-picker");
                 input.setText("Codex draft");
                 var codex = store.project(projectKey()).current();
@@ -376,8 +629,8 @@ class ChatRenderingTest {
                 assertEquals("Other draft", input.getText());
                 panel.dispose(); panel = new AiAssistantChatPanel(project, choices, false);
                 assertEquals("test-llm", ((org.agty.aiassistant.chat.ChatProviderRegistry.Choice) ((JComboBox<?>) named(panel, "llm-picker")).getSelectedItem()).id());
-                assertEquals("Other draft", component(panel, JTextArea.class).getText());
-                assertEquals(2, component(panel, JTextArea.class).getRows());
+                assertEquals("Other draft", component(panel, ChatComposerInput.class).getText());
+                assertEquals(2, component(panel, ChatComposerInput.class).getRows());
                 panel.setSize(380, 640);
                 layoutTree(panel);
                 var image = new java.awt.image.BufferedImage(380, 640, java.awt.image.BufferedImage.TYPE_INT_RGB);
@@ -410,11 +663,11 @@ class ChatRenderingTest {
                 session.codexId = "019e309f-5fe7-7a93-90d0-ce794686cdfd";
                 panel = new AiAssistantChatPanel(project, choices, false);
                 panel.updateModels(catalog);
-                component(panel, JTextArea.class).setText("Unsent draft");
-                var picker = (com.intellij.openapi.ui.ComboBox<?>) named(panel, "llm-picker");
-                assertEquals("engine-b", ((org.agty.aiassistant.chat.ChatProviderRegistry.Choice) picker.getItemAt(1)).model());
-                assertEquals("engine-a", ((org.agty.aiassistant.chat.ChatProviderRegistry.Choice) picker.getItemAt(2)).model());
-                assertTrue(picker.getMinimumPopupWidth() > picker.getFontMetrics(picker.getFont()).stringWidth("Codex · Model 10 extended context"));
+                component(panel, ChatComposerInput.class).setText("Unsent draft");
+                var picker = (com.intellij.openapi.ui.ComboBox<?>) named(panel, "model-picker");
+                assertEquals("engine-b", ((org.agty.aiassistant.core.CodexModels.Model) picker.getItemAt(1)).model());
+                assertEquals("engine-a", ((org.agty.aiassistant.core.CodexModels.Model) picker.getItemAt(2)).model());
+                assertTrue(picker.getMinimumPopupWidth() > picker.getFontMetrics(picker.getFont()).stringWidth("Model 10 extended context"));
                 picker.setSelectedIndex(1);
                 assertSame(session, store.project(projectKey()).current());
                 assertEquals("engine-b", session.selectedModel);
@@ -428,13 +681,14 @@ class ChatRenderingTest {
                 assertEquals("Unsent draft", session.draft);
                 panel.dispose(); panel = new AiAssistantChatPanel(project, choices, false);
                 panel.updateModels(catalog);
-                assertEquals("engine-b", ((org.agty.aiassistant.chat.ChatProviderRegistry.Choice) ((JComboBox<?>) named(panel, "llm-picker")).getSelectedItem()).model());
-                assertEquals("Unsent draft", component(panel, JTextArea.class).getText());
+                assertEquals("engine-b", ((org.agty.aiassistant.core.CodexModels.Model) ((JComboBox<?>) named(panel, "model-picker")).getSelectedItem()).model());
+                assertEquals("Unsent draft", component(panel, ChatComposerInput.class).getText());
                 assertEquals("high", ((org.agty.aiassistant.core.CodexModels.Effort) ((JComboBox<?>) named(panel, "reasoning-effort")).getSelectedItem()).value());
-                ((JComboBox<?>) named(panel, "llm-picker")).setSelectedIndex(1);
+                ((JComboBox<?>) named(panel, "model-picker")).setSelectedIndex(1);
                 assertEquals("engine-a", session.selectedModel);
                 assertEquals("", session.reasoningEffort);
-                assertFalse(named(panel, "reasoning-effort").isVisible());
+                assertTrue(named(panel, "reasoning-effort").isVisible());
+                assertFalse(named(panel, "reasoning-effort").isEnabled());
             } catch (Throwable e) { failure.set(e); }
             finally {
                 if (panel != null) panel.dispose();

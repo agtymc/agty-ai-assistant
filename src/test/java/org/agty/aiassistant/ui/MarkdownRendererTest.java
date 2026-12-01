@@ -5,9 +5,30 @@ import static org.junit.jupiter.api.Assertions.*;
 class MarkdownRendererTest {
     @Test void userTextPreservesLineBreaksTabsAndIndentation() {
         String message = "строка 1\n\t  строка 2 <tag>";
-        assertEquals("строка&#160;1<br>&#160;&#160;&#160;&#160;&#160;&#160;строка&#160;2&#160;&lt;tag&gt;",
+        assertEquals("строка 1<br>&#160;&#160;&#160;&#160;&#160;&#160;строка 2 &lt;tag&gt;",
                 MarkdownRenderer.userText(message, false));
         assertEquals("строка 1\n\t  строка 2 &lt;tag&gt;", MarkdownRenderer.userText(message, true));
+    }
+    @Test void userMessageWrapsAtWordBoundariesInSwing() throws Exception {
+        javax.swing.SwingUtilities.invokeAndWait(() -> {
+            String message = "Проверяем обычный перенос длинного сообщения между словами";
+            var pane = new javax.swing.JEditorPane("text/html", "<html><body>"
+                    + MarkdownRenderer.userText(message, false) + "</body></html>");
+            pane.setSize(180, 2000);
+            try {
+                String visible = pane.getDocument().getText(0, pane.getDocument().getLength());
+                int position = 0;
+                for (String word : message.split(" ")) {
+                    int start = visible.indexOf(word, position);
+                    assertTrue(start >= 0);
+                    assertEquals(pane.modelToView2D(start).getY(), pane.modelToView2D(start + word.length() - 1).getY(),
+                            "Word split across lines: " + word);
+                    position = start + word.length();
+                }
+                assertTrue(pane.modelToView2D(visible.indexOf("словами")).getY()
+                        > pane.modelToView2D(visible.indexOf("Проверяем")).getY());
+            } catch (javax.swing.text.BadLocationException e) { throw new AssertionError(e); }
+        });
     }
     private MarkdownRenderer renderer() { return new MarkdownRenderer((lang, text) -> MarkdownRenderer.escape(text)); }
     @Test void rendersMarkdownAndKeepsCopyTextUnchanged() {

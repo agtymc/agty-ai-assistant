@@ -5,7 +5,7 @@ import java.awt.event.ActionEvent;
 
 public final class ChatInput {
     private ChatInput() {}
-    public static void configure(JTextArea input, Runnable send) {
+    public static void configure(javax.swing.text.JTextComponent input, Runnable send) {
         input.getInputMap().put(KeyStroke.getKeyStroke("ENTER"), "send-message");
         input.getInputMap().put(KeyStroke.getKeyStroke("ctrl ENTER"), "send-message");
         input.getInputMap().put(KeyStroke.getKeyStroke("shift ENTER"), DefaultEditorKit.insertBreakAction);

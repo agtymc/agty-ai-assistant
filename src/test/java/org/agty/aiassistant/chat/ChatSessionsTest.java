@@ -30,6 +30,8 @@ class ChatSessionsTest {
         first.reasoningEffort = "high";
         first.confirmedThreadId = first.codexId;
         first.closed = true;
+        first.lastSuccessfulTaskMillis = 13_500;
+        first.totalTaskMillis = 72_650;
         first.promptHistory.add("/status");
         first.promptHistory.add("another question");
         first.history = "USER:\nquestion\nASSISTANT:\nanswer\n";
@@ -57,9 +59,13 @@ class ChatSessionsTest {
         assertEquals("high", selected.reasoningEffort);
         assertEquals(first.codexId, selected.confirmedThreadId);
         assertTrue(selected.closed);
+        assertEquals(13_500, selected.lastSuccessfulTaskMillis);
+        assertEquals(72_650, selected.totalTaskMillis);
         assertEquals(java.util.List.of("/status", "another question"), selected.promptHistory);
         assertEquals(first.codexId, selected.remoteId());
         var other = restored.project("/projects/first").sessions.get(1);
+        assertEquals(0, other.totalTaskMillis);
+        assertEquals(-1, other.lastSuccessfulTaskMillis);
         assertEquals("local-model", other.providerId);
         assertEquals("thread-local-123", other.remoteId());
         assertEquals(other.id, restored.project("/projects/first").providerSelections.get("local-model"));
@@ -70,6 +76,17 @@ class ChatSessionsTest {
         assertEquals("different project", restored.project("/projects/second").current().draft);
     }
 
+    @Test void nativeReloadKeepsLegacyMessagesInAnAccessiblePersistentArchiveWithoutDuplicatingNativeItems() {
+        var session = new ChatSessions.Session(); var old = new ChatSessions.Message(); old.id = "local-item"; old.markdown = "user history";
+        session.messages.add(old);
+        var nativeMessage = new ChatSessions.Message(); nativeMessage.id = "codex:turn:item"; nativeMessage.markdown = "native history";
+        session.replaceNativeMessages(java.util.List.of(nativeMessage));
+        session.replaceNativeMessages(java.util.List.of(nativeMessage));
+        assertEquals(1, session.messages.size()); assertEquals(1, session.localArchive.size());
+        var restored = XmlSerializer.deserialize(XmlSerializer.serialize(session), ChatSessions.Session.class);
+        assertEquals("user history", restored.localArchive.getFirst().markdown);
+        assertEquals("native history", restored.messages.getFirst().markdown);
+    }
     @Test void migratesLegacyPathHistoryToStableProjectIdentity() {
         ChatSessions store = new ChatSessions();
         var legacy = store.project("/old/path/project");
