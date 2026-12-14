@@ -82,6 +82,10 @@ final class SwingTranscriptPane extends JEditorPane implements UiDataProvider {
     boolean hasSelectionOrDrag() { return dragging || getSelectionStart() != getSelectionEnd(); }
     void onSelectionReleased(Runnable callback) { selectionReleased = callback; }
     void resetSelection() { dragging = false; setCaretPosition(0); }
+    @Override public String getSelectedText() {
+        return TranscriptClipboard.selectedText(this);
+    }
+
     private void copySelection() {
         String selected = getSelectedText();
         if (selected != null && !selected.isEmpty())

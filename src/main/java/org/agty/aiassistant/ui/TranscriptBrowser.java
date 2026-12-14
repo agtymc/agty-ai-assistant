@@ -11,5 +11,6 @@ interface TranscriptBrowser extends Disposable {
         update(html, autoScroll);
     }
     default MarkdownRenderer.Action resolveAction(String href) { return null; }
+    default void wheelSpeed(int percent) { }
     void resetScroll();
 }

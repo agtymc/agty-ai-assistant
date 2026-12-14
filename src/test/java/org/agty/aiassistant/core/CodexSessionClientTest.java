@@ -16,6 +16,37 @@ class CodexSessionClientTest {
                 "-cp", System.getProperty("fixture.classes"), RpcFixture.class.getName(), "rpc"),
                 directory, () -> false);
     }
+    private CodexSessionClient historyConnection(String mode) throws Exception {
+        return new CodexSessionClient(java.util.List.of(
+                java.nio.file.Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                "-cp", System.getProperty("fixture.classes"), RpcFixture.class.getName(), mode), java.nio.file.Path.of("."), () -> false);
+    }
+    @Test void legacyThreadHistoryFallsBackToReadWithTurns() throws Exception {
+        try (var client = historyConnection("history-legacy")) {
+            String id = "019ea66b-498f-7c53-b6ab-ee58b7ee2006";
+            var session = client.read(id, java.nio.file.Path.of("."));
+            assertEquals(java.util.List.of("Legacy question\n", "Legacy answer"), session.messages.stream().map(m -> m.markdown).toList());
+            assertEquals("", session.historyCursor);
+            assertEquals("codex:legacy-turn:legacy-answer", session.messages.getLast().id);
+        }
+    }
+    @Test void legacyFallbackRetainsProjectBoundaryAndDoesNotMaskPermissionErrors() throws Exception {
+        try (var client = historyConnection("history-legacy-outside")) {
+            assertThrows(java.io.IOException.class, () -> client.read("019ea66b-498f-7c53-b6ab-ee58b7ee2006", java.nio.file.Path.of(".")));
+        }
+        try (var client = historyConnection("history-denied")) {
+            var error = assertThrows(java.io.IOException.class, () -> client.historyPage("019ea66b-498f-7c53-b6ab-ee58b7ee2006", ""));
+            assertEquals("permission denied", error.getMessage());
+        }
+    }
+    @Test void summariesUseServerDatesWithoutInventingActivityForUndatedSessions() {
+        var thread = new com.google.gson.JsonObject(); thread.addProperty("id", "date-test");
+        thread.addProperty("createdAt", 100); thread.addProperty("updatedAt", 200);
+        assertEquals(200_000, CodexSessionClient.summary(thread).recentAtMillis());
+        thread.remove("updatedAt"); assertEquals(100_000, CodexSessionClient.summary(thread).recentAtMillis());
+        thread.remove("createdAt"); assertEquals(0, CodexSessionClient.summary(thread).recentAtMillis());
+    }
+
     @Test void interruptedCloseReapsProcessBeforeReleasingWorkingDirectory(
             @org.junit.jupiter.api.io.TempDir java.nio.file.Path directory) throws Exception {
         for (int i = 0; i < 6; i++) {

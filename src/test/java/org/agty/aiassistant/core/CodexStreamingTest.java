@@ -15,6 +15,75 @@ class CodexStreamingTest {
         return new CodexChatProvider(List.of(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
                 "-cp", System.getProperty("fixture.classes"), RpcFixture.class.getName(), mode));
     }
+    @Test void workAndPlanModesRemainExplicitAcrossExperimentalSettings() throws Exception {
+        var constructor = CodexChatProvider.class.getDeclaredConstructor(List.class, CodexConnectionPool.class, boolean.class); constructor.setAccessible(true);
+        for (String mode : List.of("matrix-plan", "matrix-default", "matrix-stable")) {
+            boolean experimental = !mode.equals("matrix-stable");
+            var command = List.of(Path.of(System.getProperty("java.home"), "bin", "java").toString(), "-cp", System.getProperty("fixture.classes"), RpcFixture.class.getName(), mode);
+            var provider = constructor.newInstance(command, null, experimental);
+            var requestMode = mode.equals("matrix-plan") ? org.agty.aiassistant.chat.RequestOptions.Mode.PLAN : org.agty.aiassistant.chat.RequestOptions.Mode.WORK;
+            var options = new org.agty.aiassistant.chat.RequestOptions(directory, "", "", "", org.agty.aiassistant.chat.RequestOptions.Access.READ_ONLY, requestMode, List.of(), false);
+            var events = new ArrayList<ChatEvent>(); provider.newRequest(options).run(directory, "question", events::add);
+            assertEquals(ChatEvent.Kind.DONE, events.getLast().kind(), mode);
+        }
+        var plan = new org.agty.aiassistant.chat.RequestOptions(directory, "", "", "", org.agty.aiassistant.chat.RequestOptions.Access.READ_ONLY, org.agty.aiassistant.chat.RequestOptions.Mode.PLAN, List.of(), false);
+        var error = assertThrows(IllegalStateException.class, () -> provider("rpc").newRequest(plan));
+        assertTrue(error.getMessage().contains("экспериментального API"));
+    }
+    @Test void disablingExperimentalApiResetsPlanRetainedByTheSameNativeSession() throws Exception {
+        var constructor = CodexChatProvider.class.getDeclaredConstructor(List.class, CodexConnectionPool.class, boolean.class);
+        constructor.setAccessible(true);
+        var command = List.of(Path.of(System.getProperty("java.home"), "bin", "java").toString(), "-cp", System.getProperty("fixture.classes"), RpcFixture.class.getName(), "retained-plan");
+        var options = new org.agty.aiassistant.chat.RequestOptions(directory, "", "", "", org.agty.aiassistant.chat.RequestOptions.Access.READ_ONLY,
+                org.agty.aiassistant.chat.RequestOptions.Mode.PLAN, List.of(), false);
+        var events = new ArrayList<ChatEvent>();
+        try (var pool = new CodexConnectionPool()) {
+            pool.setExperimental(true);
+            constructor.newInstance(command, pool, true).newRequest(options).run(directory, "make a plan", events::add);
+            String id = events.stream().filter(e -> e.kind() == ChatEvent.Kind.SESSION).findFirst().orElseThrow().text();
+            assertTrue(java.nio.file.Files.exists(directory.resolve(".rpc-plan-retained")));
+            pool.setExperimental(false);
+            var work = new org.agty.aiassistant.chat.RequestOptions(directory, id, "", "", org.agty.aiassistant.chat.RequestOptions.Access.READ_ONLY,
+                    org.agty.aiassistant.chat.RequestOptions.Mode.WORK, List.of(), false);
+            events.clear();
+            constructor.newInstance(command, pool, false).newRequest(work).run(directory, "implement", events::add);
+            assertEquals(ChatEvent.Kind.DONE, events.getLast().kind());
+            assertTrue(events.stream().anyMatch(e -> e.kind() == ChatEvent.Kind.STATUS && e.text().contains("Переключение сессии")));
+            assertFalse(java.nio.file.Files.exists(directory.resolve(".rpc-plan-retained")));
+            events.clear();
+            constructor.newInstance(command, pool, false).newRequest(work).run(directory, "continue working", events::add);
+            assertEquals(ChatEvent.Kind.DONE, events.getLast().kind());
+            assertFalse(events.stream().anyMatch(e -> e.kind() == ChatEvent.Kind.STATUS && e.text().contains("Переключение сессии")));
+        }
+    }
+    @Test void finalAnswerIsRecoveredFromInlineTurnOrReadWithoutResendingTheTask() throws Exception {
+        for (String mode : List.of("answer-inline", "answer-read")) {
+            var events = new ArrayList<ChatEvent>();
+            provider(mode).newRequest().run(directory, "question", events::add);
+            assertTrue(events.stream().anyMatch(e -> e.kind() == ChatEvent.Kind.MESSAGE && e.text().equals("Recovered answer")), mode);
+            assertEquals(ChatEvent.Kind.DONE, events.getLast().kind());
+        }
+    }
+    @Test void completionWithoutAnyAnswerIsAnErrorRatherThanSuccess() {
+        var events = new ArrayList<ChatEvent>();
+        var error = assertThrows(java.io.IOException.class, () -> provider("answer-empty").newRequest().run(directory, "question", events::add));
+        assertTrue(error.getMessage().contains("без текста ответа"));
+        assertTrue(events.stream().noneMatch(e -> e.kind() == ChatEvent.Kind.DONE));
+    }
+    @Test void nonRetryableErrorsFailButRetryNotificationsAllowTheAnswerToArrive() throws Exception {
+        var events = new ArrayList<ChatEvent>();
+        assertThrows(IllegalStateException.class, () -> provider("terminal-error").newRequest().run(directory, "question", events::add));
+        assertTrue(events.stream().anyMatch(e -> e.kind() == ChatEvent.Kind.ERROR && e.text().contains("fixture provider error")));
+        assertTrue(events.stream().noneMatch(e -> e.kind() == ChatEvent.Kind.DONE));
+        events.clear(); provider("retry-error").newRequest().run(directory, "question", events::add);
+        assertEquals(ChatEvent.Kind.DONE, events.getLast().kind());
+    }
+    @Test void emptyFinalItemCannotEraseAlreadyStreamedAnswer() {
+        var stream = new CodexStream();
+        stream.parse(com.google.gson.JsonParser.parseString("{\"method\":\"item/agentMessage/delta\",\"params\":{\"itemId\":\"answer\",\"delta\":\"Visible answer\"}}").getAsJsonObject());
+        var result = stream.parse(com.google.gson.JsonParser.parseString("{\"method\":\"item/completed\",\"params\":{\"item\":{\"id\":\"answer\",\"type\":\"agentMessage\",\"text\":\"\"}}}").getAsJsonObject());
+        assertEquals("Visible answer", result.text()); assertTrue(stream.hasAssistantOutput());
+    }
     @Test void defaultModeQuestionsRoundTripOnNewAndResumedThreads() throws Exception {
         for (String thread : List.of("", "019e309f-5fe7-7a93-90d0-ce794686cdfd")) {
             var options = new org.agty.aiassistant.chat.RequestOptions(directory, thread, "", "",

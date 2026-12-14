@@ -7,6 +7,8 @@ import static org.agty.aiassistant.chat.ChatEvent.Kind.*;
 
 /** App-server deltas become provider-independent snapshots with stable item ids. */
 final class CodexStream {
+    private boolean assistantOutput;
+    boolean hasAssistantOutput() { return assistantOutput; }
     private final Map<String, String> text = new HashMap<>();
     ChatEvent parse(JsonObject notification) {
         String method = string(notification, "method");
@@ -29,6 +31,7 @@ final class CodexStream {
             boolean message = method.equals("item/agentMessage/delta");
             String value = text.getOrDefault(id, "") + string(p, "delta");
             store(id, value);
+            if (message && !value.isBlank()) assistantOutput = true;
             return new ChatEvent(message ? MESSAGE : ACTIVITY, id, message ? "" : "Пояснение / план", value, false);
         }
         if (method.equals("item/commandExecution/outputDelta")) {
@@ -62,7 +65,11 @@ final class CodexStream {
             String error = turn.has("error") && turn.get("error").isJsonObject() ? string(turn.getAsJsonObject("error"), "message") : string(turn, "status");
             return ChatEvent.simple(ERROR, "Запрос не завершён: " + error);
         }
-        if (method.equals("error")) return ChatEvent.simple(STATUS, p.has("error") && p.get("error").isJsonObject() ? string(p.getAsJsonObject("error"), "message") : "Codex сообщил об ошибке");
+        if (method.equals("error")) {
+            boolean retry = !p.has("willRetry") || p.get("willRetry").getAsBoolean();
+            String message = p.has("error") && p.get("error").isJsonObject() ? string(p.getAsJsonObject("error"), "message") : "Codex сообщил об ошибке";
+            return ChatEvent.simple(retry ? STATUS : ERROR, message);
+        }
         if (!method.equals("item/started") && !method.equals("item/completed")) {
             // Raw reasoning and token-level internal events must never reach public history.
             if (method.contains("reasoning") || method.startsWith("thread/") || method.equals("turn/started"))
@@ -74,8 +81,9 @@ final class CodexStream {
         String type = string(item, "type");
         if (type.equals("agentMessage")) {
             String value = string(item, "text");
-            if (!complete && value.isEmpty()) value = text.getOrDefault(id, "");
+            if (value.isBlank()) value = text.getOrDefault(id, "");
             store(id, value);
+            if (!value.isBlank()) assistantOutput = true;
             return new ChatEvent(MESSAGE, id, "", value, complete);
         }
         if (type.equals("reasoning")) {

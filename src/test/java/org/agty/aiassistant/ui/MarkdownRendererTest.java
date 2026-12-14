@@ -5,7 +5,7 @@ import static org.junit.jupiter.api.Assertions.*;
 class MarkdownRendererTest {
     @Test void userTextPreservesLineBreaksTabsAndIndentation() {
         String message = "строка 1\n\t  строка 2 <tag>";
-        assertEquals("строка 1<br>&#160;&#160;&#160;&#160;&#160;&#160;строка 2 &lt;tag&gt;",
+        assertEquals("строка 1<br><span class=\"agty-tab\" data-agty-tab=\"9\">&#160;&#160;&#160;&#160;</span>&#160;&#160;строка 2 &lt;tag&gt;",
                 MarkdownRenderer.userText(message, false));
         assertEquals("строка 1\n\t  строка 2 &lt;tag&gt;", MarkdownRenderer.userText(message, true));
     }
@@ -41,6 +41,12 @@ class MarkdownRendererTest {
         assertTrue(html.contains("a&#160;&lt;&#160;b"));
         assertTrue(r.actions().values().contains(new MarkdownRenderer.Action("copy", code)));
         assertTrue(r.actions().values().contains(new MarkdownRenderer.Action("open", "File.java:42")));
+    }
+    @Test void strikethroughPreservesNestedMarkupInBothRenderers() {
+        var renderer = renderer();
+        assertTrue(renderer.render("~~**старое**~~").contains("<strike><strong>старое</strong></strike>"));
+        renderer.browser(true);
+        assertTrue(renderer.render("~~**старое**~~").contains("<del><strong>старое</strong></del>"));
     }
     @Test void disablesHtmlAndDoesNotLoadImages() {
         var r = renderer();

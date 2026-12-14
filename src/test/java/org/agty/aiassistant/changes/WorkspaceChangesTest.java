@@ -12,6 +12,40 @@ class WorkspaceChangesTest {
         var operation = new com.google.gson.JsonObject(); operation.addProperty("type", kind); if (target != null) operation.addProperty("move_path", target);
         item.add("kind", operation); var list = new com.google.gson.JsonArray(); list.add(item); object.add("changes", list); changes.report(source, object);
     }
+    @Test void targetedSnapshotsIgnoreUnrelatedFilesAndCaptureKnownApprovalPaths() throws Exception {
+        Files.writeString(root.resolve("unrelated.txt"), "not captured");
+        Files.writeString(root.resolve("file.txt"), "original\n");
+        try (var changes = WorkspaceChanges.targeted(root)) {
+            var plan = JsonParser.parseString("{\"changes\":[{\"path\":\"file.txt\",\"kind\":{\"type\":\"update\"}}]}").getAsJsonObject();
+            changes.plan("change", plan); changes.captureBeforeApproval("change");
+            Files.writeString(root.resolve("file.txt"), "changed\n"); Files.writeString(root.resolve("unrelated.txt"), "external change");
+            report(changes, "file.txt", "update", null, "@@ -1 +1 @@\n-original\n+changed\n"); changes.finish();
+            assertEquals(1, changes.changes().size()); assertTrue(changes.changes().getFirst().proven());
+            changes.rollback(changes.changes()); assertEquals("original\n", Files.readString(root.resolve("file.txt")));
+            assertEquals("external change", Files.readString(root.resolve("unrelated.txt")));
+        }
+    }
+    @Test void completedChangesWithoutApprovalDoNotInventOriginalVersions() throws Exception {
+        Files.writeString(root.resolve("file.txt"), "original\n");
+        try (var changes = WorkspaceChanges.targeted(root)) {
+            Files.writeString(root.resolve("file.txt"), "changed\n");
+            report(changes, "file.txt", "update", null, "@@ -1 +1 @@\n-original\n+changed\n"); changes.finish();
+            assertEquals(1, changes.changes().size()); assertFalse(changes.changes().getFirst().proven());
+            assertThrows(java.io.IOException.class, () -> changes.rollback(changes.changes()));
+        }
+    }
+    @Test void exhaustedSnapshotBudgetNeverGrantsRollbackForUnknownOriginals() throws Exception {
+        var file = root.resolve("file.txt"); Files.writeString(file, "original\n");
+        try (var changes = WorkspaceChanges.capture(root, java.time.Duration.ZERO)) {
+            assertTrue(changes.snapshotLimited());
+            Files.writeString(file, "changed\n");
+            report(changes, "file.txt", "update", null, "@@ -1 +1 @@\n-original\n+changed\n");
+            changes.finish();
+            assertFalse(changes.changes().getFirst().proven());
+            assertThrows(java.io.IOException.class, () -> changes.rollback(changes.changes()));
+            assertEquals("changed\n", Files.readString(file));
+        }
+    }
     @Test void rollbackPreservesDirtyBaselineAndRejectsLaterEdits() throws Exception {
         var file = root.resolve("file.txt"); Files.writeString(file, "user draft\n");
         try (var changes = WorkspaceChanges.capture(root)) {

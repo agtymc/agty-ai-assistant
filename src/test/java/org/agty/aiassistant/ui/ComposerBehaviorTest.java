@@ -32,6 +32,163 @@ import static org.junit.jupiter.api.Assertions.*;
 
 /** Composer behavior against the real Swing panel, without calling a model or native Codex. */
 class ComposerBehaviorTest {
+    @Test void disablingSnapshotsAlwaysWarnsEvenWhenTheGitIndicatorWasDismissed(@org.junit.jupiter.api.io.TempDir Path root) throws Exception {
+        withPanel((panel, sessions) -> {
+            var button = (JToggleButton) named(panel, "project-snapshots");
+            var configure = AiAssistantChatPanel.class.getDeclaredMethod("configureSnapshots", JToggleButton.class, Path.class); configure.setAccessible(true);
+            configure.invoke(panel, button, root);
+            var settings = new org.agty.aiassistant.settings.ProjectTaskSettings(root);
+            boolean hidden = settings.versionControlWarningDismissed(); settings.saveVersionControlWarningDismissed(true);
+            assertFalse(button.getToolTipText().contains("следующим")); assertFalse(button.getToolTipText().contains(".agty"));
+            var confirmations = new AtomicInteger();
+            var previous = TestDialogManager.setTestDialog(message -> {
+                assertTrue(message.contains("исходные версии")); confirmations.incrementAndGet(); return Messages.NO;
+            });
+            try {
+                button.doClick(); assertTrue(button.isSelected()); assertEquals(1, confirmations.get());
+                assertTrue(settings.snapshotsEnabled());
+                TestDialogManager.setTestDialog(message -> { confirmations.incrementAndGet(); return Messages.YES; });
+                button.doClick(); assertFalse(button.isSelected()); assertFalse(settings.snapshotsEnabled());
+                assertEquals(2, confirmations.get());
+                button.doClick(); assertTrue(button.isSelected()); assertEquals(2, confirmations.get());
+            } finally { TestDialogManager.setTestDialog(previous); settings.saveVersionControlWarningDismissed(hidden); }
+        });
+    }
+    @Test void endShortcutsOnRealComposerUseLineBoundaryThroughIdeDispatcher() throws Exception {
+        withPanel((panel, sessions) -> {
+            var editor = input(panel);
+            editor.setText("Первая строка\nВторая строка\nТретья строка");
+            for (String key : List.of("END", "shift END", "ctrl END", "ctrl shift END")) {
+                editor.setCaretPosition(0);
+                var stroke = KeyStroke.getKeyStroke(key);
+                var action = com.intellij.openapi.actionSystem.ex.ActionUtil.getActions(editor).stream()
+                        .filter(a -> java.util.Arrays.stream(a.getShortcutSet().getShortcuts()).anyMatch(shortcut ->
+                                shortcut instanceof com.intellij.openapi.actionSystem.KeyboardShortcut keyboard
+                                        && stroke.equals(keyboard.getFirstKeyStroke())))
+                        .findFirst().orElseThrow();
+                action.actionPerformed(com.intellij.openapi.actionSystem.AnActionEvent.createFromAnAction(
+                        action, null, "test", com.intellij.openapi.actionSystem.DataContext.EMPTY_CONTEXT));
+                int expected = key.contains("ctrl") ? editor.getDocument().getLength() : "Первая строка".length();
+                assertEquals(expected, editor.getCaretPosition(), key);
+                assertEquals(key.contains("shift") ? 0 : expected, editor.getCaret().getMark(), key);
+            }
+        });
+    }
+    @Test void homeAndDeleteLineWorkThroughLocalIdeActionsOnRealComposer() throws Exception {
+        withPanel((panel, sessions) -> {
+            var editor = input(panel);
+            String draft = "Первая строка\nВторая строка\nТретья строка";
+            for (String key : List.of("HOME", "shift HOME", "ctrl HOME", "ctrl shift HOME")) {
+                editor.setText(draft); editor.setCaretPosition(18);
+                invokeIdeKey(editor, key);
+                int expected = key.contains("ctrl") ? 0 : 14;
+                assertEquals(expected, editor.getCaretPosition(), key);
+                assertEquals(key.contains("shift") ? 18 : expected, editor.getCaret().getMark(), key);
+            }
+            for (int position : new int[]{0, 18, draft.length()}) {
+                editor.setText(draft); editor.setCaretPosition(position);
+                invokeIdeKey(editor, "ctrl Y");
+                String expected = position == 0 ? "Вторая строка\nТретья строка"
+                        : position == 18 ? "Первая строка\nТретья строка" : "Первая строка\nВторая строка";
+                assertEquals(expected, editor.getText());
+            }
+            editor.setText("Единственная строка"); invokeIdeKey(editor, "ctrl Y"); assertEquals("", editor.getText());
+            invokeIdeKey(editor, "ctrl Y"); assertEquals("", editor.getText());
+            editor.setText("строка\n"); editor.setCaretPosition(7); invokeIdeKey(editor, "ctrl Y"); assertEquals("строка", editor.getText());
+            editor.setEditable(false); invokeIdeKey(editor, "ctrl Y"); assertEquals("строка", editor.getText());
+        });
+    }
+    private static void invokeIdeKey(ChatComposerInput editor, String key) {
+        var stroke = KeyStroke.getKeyStroke(key);
+        var action = com.intellij.openapi.actionSystem.ex.ActionUtil.getActions(editor).stream()
+                .filter(a -> java.util.Arrays.stream(a.getShortcutSet().getShortcuts()).anyMatch(shortcut ->
+                        shortcut instanceof com.intellij.openapi.actionSystem.KeyboardShortcut keyboard
+                                && stroke.equals(keyboard.getFirstKeyStroke())))
+                .findFirst().orElseThrow();
+        action.actionPerformed(com.intellij.openapi.actionSystem.AnActionEvent.createFromAnAction(
+                action, null, "test", com.intellij.openapi.actionSystem.DataContext.EMPTY_CONTEXT));
+    }
+    @Test void voiceStartsOffAndFailedSubmissionCannotOverwriteAnExistingDraft() throws Exception {
+        withPanel((panel, sessions) -> {
+            var button = (JToggleButton) named(panel, "voice-input");
+            assertNotNull(button.getIcon()); assertFalse(button.isSelected());
+            input(panel).setText("Ручной черновик");
+            // No model is selected: sending is refused before a provider can be called.
+            var method = AiAssistantChatPanel.class.getDeclaredMethod("deliverVoice", String.class); method.setAccessible(true);
+            var error = assertThrows(java.lang.reflect.InvocationTargetException.class, () -> method.invoke(panel, "Голосовой запрос"));
+            assertInstanceOf(IllegalStateException.class, error.getCause());
+            assertEquals("Ручной черновик", input(panel).getText());
+            assertEquals("Ручной черновик", sessions.current().draft);
+        });
+    }
+    @Test void unsentVoiceDraftIsSavedToItsOriginalChat() throws Exception {
+        withPanel((panel, sessions) -> {
+            var original = sessions.current(); var other = sessions.create(); panel.selectSessionById(other.id);
+            input(panel).setText("Второй чат");
+            var method = AiAssistantChatPanel.class.getDeclaredMethod("preserveVoiceDraft", String.class, String.class); method.setAccessible(true);
+            method.invoke(panel, original.id, "Незавершённая диктовка");
+            assertEquals("Незавершённая диктовка", original.draft);
+            assertEquals("Второй чат", input(panel).getText()); assertSame(other, sessions.current());
+        });
+    }
+
+    @Test void promptHistoryCannotOverwriteTypedDraftEvenWhenActionIsInvokedDirectly() throws Exception {
+        withPanel((panel, sessions) -> {
+            sessions.current().promptHistory.addAll(List.of("older prompt", "latest prompt"));
+            var editor = input(panel);
+            for (String draft : List.of("Текущий текст", "первая строка\nвторая строка", " ", "[Изображение 1]")) {
+                editor.setText(draft);
+                for (int position : new int[]{0, editor.getDocument().getLength()}) {
+                    editor.setCaretPosition(position);
+                    assertNotEquals("previous-prompt", editor.getInputMap().get(KeyStroke.getKeyStroke("UP")));
+                    editor.getActionMap().get("previous-prompt").actionPerformed(new java.awt.event.ActionEvent(editor, 0, ""));
+                    assertEquals(draft, editor.getText());
+                }
+            }
+            editor.setText("");
+            editor.getActionMap().get("previous-prompt").actionPerformed(new java.awt.event.ActionEvent(editor, 0, ""));
+            assertEquals("latest prompt", editor.getText());
+            editor.setCaretPosition(editor.getDocument().getLength()); editor.replaceSelection(" edited");
+            editor.getActionMap().get("previous-prompt").actionPerformed(new java.awt.event.ActionEvent(editor, 0, ""));
+            assertEquals("latest prompt edited", editor.getText());
+        });
+    }
+
+    @Test void historyKeysRequireAnUnselectedCaretAtTheEndOfAnUneditedPrompt() throws Exception {
+        withPanel((panel, sessions) -> {
+            var editor = input(panel);
+            var up = KeyStroke.getKeyStroke("UP");
+            var down = KeyStroke.getKeyStroke("DOWN");
+            var event = new java.awt.event.ActionEvent(editor, 0, "");
+            String latest = "Первая строка\nВторая строка";
+            sessions.current().promptHistory.addAll(List.of("Раньше", latest));
+            editor.setText("");
+            editor.getActionForKeyStroke(up).actionPerformed(event);
+            assertEquals(latest, editor.getText());
+            int end = latest.length();
+            editor.setCaretPosition(end - 2);
+            assertNotEquals("previous-prompt", editor.getInputMap().get(up));
+            assertNotEquals("next-prompt", editor.getInputMap().get(down));
+            editor.setSize(400, 100);
+            editor.getActionForKeyStroke(up).actionPerformed(event);
+            assertEquals(latest, editor.getText());
+            assertTrue(editor.getCaretPosition() <= latest.indexOf('\n'), "Up must move to the preceding visual line");
+            editor.moveCaretPosition(end);
+            assertNotEquals("previous-prompt", editor.getInputMap().get(up), "Selection ends at the last character");
+            editor.setCaretPosition(end);
+            assertEquals("previous-prompt", editor.getInputMap().get(up));
+            editor.getActionForKeyStroke(up).actionPerformed(event);
+            assertEquals("Раньше", editor.getText());
+            editor.getActionForKeyStroke(down).actionPerformed(event);
+            assertEquals(latest, editor.getText());
+            editor.replaceSelection("!");
+            editor.select(end, end + 1);
+            editor.replaceSelection("");
+            assertEquals(latest, editor.getText());
+            assertNotEquals("previous-prompt", editor.getInputMap().get(up), "Edited text is a draft even if it matches history");
+        });
+    }
+
     @Test void oldClipboardImagesAreNotDraftAttachmentsOrSentAgain() throws Exception {
         withPanel((panel, sessions) -> {
             var session = sessions.current();
@@ -265,8 +422,11 @@ class ComposerBehaviorTest {
             });
             var busy = AiAssistantChatPanel.class.getDeclaredMethod("busy", boolean.class);
             busy.setAccessible(true); busy.invoke(panel, true);
-            for (String name : List.of("include-context", "context-preview", "access-mode", "unrestricted-mode", "model-picker"))
+            for (String name : List.of("include-context", "context-preview", "access-mode", "unrestricted-mode", "model-picker", "voice-input"))
                 assertTrue(((JComponent) named(panel, name)).isEnabled(), name);
+            var microphone = (JToggleButton) named(panel, "voice-input");
+            microphone.setSelected(true); microphone.doClick();
+            assertFalse(microphone.isSelected(), "Microphone can be switched off while the main model is thinking");
             context.doClick(); assertTrue(sessions.current().includeContext);
             ((JToggleButton) named(panel, "access-mode")).doClick();
             assertFalse(sessions.writeAccess);

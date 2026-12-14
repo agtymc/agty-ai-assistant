@@ -20,6 +20,142 @@ class TaskRunnerTest {
         }
         @Override public void cancel() { cancellations.incrementAndGet(); release.countDown(); }
     }
+    @Test void snapshotsCanBeDisabledForAllSessionsThroughProjectPolicy() throws Exception {
+        try (var runner = new TaskRunner(Runnable::run)) {
+            runner.snapshotsEnabled(() -> false);
+            for (int i = 0; i < 2; i++) {
+                var session = new ChatSessions.Session(); var request = new Request();
+                var task = runner.start(session, request, directory, "question", "question", "Fixture", true);
+                assertTrue(request.entered.await(2, TimeUnit.SECONDS)); assertNull(task.workspace);
+                request.release.countDown();
+            }
+        }
+    }
+    @Test void deletingTheEditedTaskResumesQueueButHonorsManualPause() throws Exception {
+        for (boolean manualPause : new boolean[]{false, true}) {
+            try (var runner = new TaskRunner(Runnable::run)) {
+                var session = new ChatSessions.Session(); var blocked = new Request(); var next = new Request();
+                String key;
+                try (var lease = runner.pauseQueue(session)) {
+                    runner.enqueue(session, () -> blocked, directory, "blocked", "blocked", "Fixture", false);
+                    runner.enqueue(session, () -> next, directory, "next", "next", "Fixture", false);
+                    key = runner.queueMessages(session).getFirst().id();
+                    runner.setQueueEditing(session, key, true);
+                }
+                assertTrue(runner.queueWaitingForEdits(session));
+                if (manualPause) runner.setQueuePaused(session, true);
+                try (var lease = runner.pauseQueue(session)) { runner.removeQueued(session, runner.queueIndex(session, key)); }
+                assertFalse(runner.queueWaitingForEdits(session)); assertEquals(1, blocked.entered.getCount());
+                if (manualPause) {
+                    assertFalse(next.entered.await(100, TimeUnit.MILLISECONDS));
+                    runner.setQueuePaused(session, false);
+                }
+                assertTrue(next.entered.await(2, TimeUnit.SECONDS)); next.release.countDown();
+            }
+        }
+    }
+    @Test void queueRunsEarlierTasksButPausesAtTheEditedTaskUsingStableIdentity() throws Exception {
+        try (var runner = new TaskRunner(Runnable::run)) {
+            var session = new ChatSessions.Session(); var first = new Request(); var second = new Request(); var edited = new Request();
+            runner.start(session, first, directory, "first", "first", "Fixture", false);
+            assertTrue(first.entered.await(2, TimeUnit.SECONDS));
+            runner.enqueue(session, () -> second, directory, "second", "second", "Fixture", false);
+            runner.enqueue(session, () -> edited, directory, "edited", "edited", "Fixture", false);
+            String key = runner.queueMessages(session).get(1).id();
+            assertTrue(runner.setQueueEditing(session, key, true));
+            first.release.countDown(); assertTrue(second.entered.await(2, TimeUnit.SECONDS));
+            assertEquals(0, runner.queueIndex(session, key));
+            assertFalse(session.queuePaused); assertEquals(1, edited.entered.getCount());
+            var paused = new CountDownLatch(1); runner.subscribe(task -> { if (runner.queueWaitingForEdits(session)) paused.countDown(); });
+            second.release.countDown(); assertTrue(paused.await(2, TimeUnit.SECONDS));
+            assertEquals(1, edited.entered.getCount()); assertEquals(key, runner.queueMessages(session).getFirst().id());
+            try (var lease = runner.pauseQueue(session)) {
+                runner.editQueued(session, runner.queueIndex(session, key), "saved edit");
+                runner.setQueueEditing(session, key, false);
+            }
+            assertFalse(session.queuePaused, "Editing must not enable the user's manual pause");
+            assertFalse(runner.queueWaitingForEdits(session));
+            assertTrue(edited.entered.await(2, TimeUnit.SECONDS)); edited.release.countDown();
+        }
+    }
+    @Test void manualPauseSurvivesInspectorClosureUntilExplicitResume() throws Exception {
+        try (var runner = new TaskRunner(Runnable::run)) {
+            var session = new ChatSessions.Session(); var request = new Request();
+            try (var inspector = runner.pauseQueue(session)) {
+                runner.setQueuePaused(session, true);
+                runner.enqueue(session, () -> request, directory, "question", "question", "Fixture", false);
+                runner.editQueued(session, 0, "saved edit");
+            }
+            assertFalse(request.entered.await(100, TimeUnit.MILLISECONDS));
+            assertEquals(java.util.List.of("saved edit"), runner.queuedMessages(session));
+            runner.setQueuePaused(session, false);
+            assertTrue(request.entered.await(2, TimeUnit.SECONDS)); request.release.countDown();
+        }
+    }
+    @Test void queuedEditsPreserveContextAndReorderingControlsActualExecution() throws Exception {
+        try (var runner = new TaskRunner(Runnable::run)) {
+            var session = new ChatSessions.Session();
+            var seen = new java.util.concurrent.CopyOnWriteArrayList<String>();
+            var done = new CountDownLatch(2);
+            java.util.function.Supplier<ChatProvider.Request> factory = () -> new ChatProvider.Request() {
+                public void run(Path root, String prompt, java.util.function.Consumer<ChatEvent> events) {
+                    seen.add(prompt); events.accept(new ChatEvent(ChatEvent.Kind.DONE, "", "", "", true)); done.countDown();
+                }
+                public void cancel() { }
+            };
+            try (var pause = runner.pauseQueue(session)) {
+                runner.enqueue(session, factory, directory, org.agty.aiassistant.chat.UserMessageEnvelope.wrap("context\nUSER:\n", "old"), "old", "Fixture", false);
+                runner.enqueue(session, factory, directory, "second", "second", "Fixture", false);
+                runner.editQueued(session, 0, "edited\nUSER:\nliteral");
+                runner.moveQueued(session, 1, 0);
+                assertEquals(java.util.List.of("second", "edited\nUSER:\nliteral"), runner.queuedMessages(session));
+                assertThrows(IllegalArgumentException.class, () -> runner.editQueued(session, 0, "  "));
+                assertTrue(seen.isEmpty());
+            }
+            assertTrue(done.await(3, TimeUnit.SECONDS));
+            assertEquals("second", seen.get(0));
+            assertEquals("edited\nUSER:\nliteral", org.agty.aiassistant.chat.UserMessageEnvelope.extract(seen.get(1)));
+            assertTrue(seen.get(1).contains("context\nUSER:\n"));
+        }
+    }
+    @Test void serverRejectsClarificationBeforeLocalCompletionEvent() throws Exception {
+        try (var runner = new TaskRunner(Runnable::run)) {
+            var session = new ChatSessions.Session(); var entered = new CountDownLatch(1); var release = new CountDownLatch(1); var fallback = new CountDownLatch(1);
+            var request = new ChatProvider.Request() {
+                public void run(Path root, String prompt, java.util.function.Consumer<ChatEvent> events) throws Exception { entered.countDown(); release.await(); }
+                public void steer(String prompt) throws Exception { throw new java.io.IOException("no active turn: already completed"); }
+                public void cancel() { release.countDown(); }
+            };
+            var task = runner.start(session, request, directory, "first", "first", "Fixture", false);
+            assertTrue(entered.await(2, TimeUnit.SECONDS));
+            runner.steer(session.id, "clarification", "clarification", null, fallback::countDown);
+            assertTrue(fallback.await(2, TimeUnit.SECONDS));
+            assertSame(task, runner.task(session.id)); assertTrue(task.active());
+            assertEquals(1, session.messages.stream().filter(m -> m.title.equals("Вы")).count());
+            release.countDown();
+        }
+    }
+    @Test void completedClarificationCallsFallbackWithoutStartingAnotherTask() {
+        try (var runner = new TaskRunner(Runnable::run)) {
+            var fallback = new java.util.concurrent.atomic.AtomicInteger();
+            runner.steer("missing", "prompt", "question", null, fallback::incrementAndGet);
+            assertEquals(1, fallback.get()); assertNull(runner.task("missing"));
+        }
+    }
+    @Test void deletedSessionsDisappearFromTaskHistoryAndActiveOnesAreProtected() throws Exception {
+        try (var runner = new TaskRunner(Runnable::run)) {
+            var session = new ChatSessions.Session(); var request = new Request();
+            var done = new CountDownLatch(1);
+            runner.subscribe(task -> { if (!task.active()) done.countDown(); });
+            var task = runner.start(session, request, directory, "q", "q", "Fixture", false);
+            assertTrue(request.entered.await(2, TimeUnit.SECONDS));
+            assertThrows(IllegalStateException.class, () -> runner.forgetSessions(java.util.Set.of(session.id)));
+            request.release.countDown(); assertTrue(done.await(2, TimeUnit.SECONDS));
+            runner.forgetSessions(java.util.Set.of(session.id));
+            assertNull(runner.task(session.id)); assertNull(runner.taskByRequest(task.id));
+        }
+    }
+
     @Test void lateAnswerWriteDoesNotReplaceCompletedTaskStatus() throws Exception {
         var ready = new CountDownLatch(1); var finishTurn = new CountDownLatch(1);
         var allowAnswerReturn = new CountDownLatch(1); var finished = new CountDownLatch(1);

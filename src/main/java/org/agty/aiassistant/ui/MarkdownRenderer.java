@@ -5,6 +5,7 @@ import org.commonmark.parser.Parser;
 import org.commonmark.renderer.NodeRenderer;
 import org.commonmark.renderer.html.*;
 import org.commonmark.ext.gfm.tables.TablesExtension;
+import org.commonmark.ext.gfm.strikethrough.Strikethrough;
 import org.commonmark.ext.gfm.strikethrough.StrikethroughExtension;
 import java.util.*;
 import java.util.function.BiFunction;
@@ -32,10 +33,10 @@ public final class MarkdownRenderer {
     public String render(String markdown) {
         var extensions = List.of(TablesExtension.create(), StrikethroughExtension.create());
         var parser = Parser.builder().extensions(extensions).build();
-        var renderer = HtmlRenderer.builder().extensions(extensions).escapeHtml(true)
+        var renderer = HtmlRenderer.builder().escapeHtml(true)
                 .nodeRendererFactory(context -> new NodeRenderer() {
                     @Override public Set<Class<? extends Node>> getNodeTypes() {
-                        return Set.of(FencedCodeBlock.class, IndentedCodeBlock.class, Link.class, Image.class, Code.class);
+                        return Set.of(FencedCodeBlock.class, IndentedCodeBlock.class, Link.class, Image.class, Code.class, Strikethrough.class);
                     }
                     @Override public void render(Node node) {
                         HtmlWriter out = context.getWriter();
@@ -43,6 +44,12 @@ public final class MarkdownRenderer {
                             code(out, code.getInfo().split("\\s+", 2)[0], code.getLiteral());
                         } else if (node instanceof IndentedCodeBlock code) {
                             code(out, "text", code.getLiteral());
+                        } else if (node instanceof Strikethrough) {
+                            // HTMLEditorKit supports the HTML 3.2 strike element.
+                            String tag = browser ? "del" : "strike";
+                            out.tag(tag);
+                            for (Node child = node.getFirstChild(); child != null; child = child.getNext()) context.render(child);
+                            out.tag("/" + tag);
                         } else if (node instanceof Link link) {
                             out.raw("<a href=\"" + action("open", link.getDestination()) + "\">");
                             for (Node child = node.getFirstChild(); child != null; child = child.getNext()) context.render(child);
@@ -65,7 +72,7 @@ public final class MarkdownRenderer {
                                 + " &nbsp; <a href=\"" + action("copy", code) + "\">Копировать код</a></div><div class=\"codeblock\"><code>"
                                 + (browser ? highlight.apply(language, code) : codeWhitespace(highlight.apply(language, code))) + "</code></div>");
                     }
-                }).build();
+                }).extensions(extensions).build();
         return renderer.render(parser.parse(markdown));
     }
     static String codeWhitespace(String html) {
@@ -80,7 +87,10 @@ public final class MarkdownRenderer {
             else if (c == '\r') { /* CRLF is displayed as one break. */ }
             else if (c == ' ' || c == '\t') {
                 int count = c == '\t' ? 4 - column % 4 : 1;
-                result.append("&#160;".repeat(count)); column += count;
+                if (c == '\t') result.append("<span class=\"agty-tab\" data-agty-tab=\"").append(i).append("\">");
+                result.append("&#160;".repeat(count));
+                if (c == '\t') result.append("</span>");
+                column += count;
             } else {
                 result.append(c);
                 if (c == '&') {
@@ -99,7 +109,9 @@ public final class MarkdownRenderer {
         var spaces = java.util.regex.Pattern.compile("(?:&#160;)+").matcher(html);
         var result = new StringBuilder();
         while (spaces.find()) {
-            boolean indentation = spaces.start() == 0 || html.regionMatches(spaces.start() - 4, "<br>", 0, 4);
+            int lineStart = html.lastIndexOf("<br>", spaces.start());
+            String prefix = html.substring(lineStart < 0 ? 0 : lineStart + 4, spaces.start());
+            boolean indentation = prefix.replaceAll("<[^>]*>", "").replace("&#160;", " ").isBlank();
             String run = spaces.group();
             // Keep indentation, but allow normal word wrapping at inter-word spaces.
             spaces.appendReplacement(result, indentation ? run : run.substring(0, run.length() - 6) + " ");

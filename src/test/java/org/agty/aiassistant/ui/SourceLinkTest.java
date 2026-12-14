@@ -5,6 +5,13 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class SourceLinkTest {
     private final Path root = Path.of(System.getProperty("java.io.tmpdir"), "project").toAbsolutePath();
+    @Test void fullAccessAllowsExternalFileLinksButNotExecutableSchemes() {
+        Path external = root.resolveSibling("outside.txt");
+        assertEquals(external, SourceLink.parse(root, external + "#L12", true).path());
+        assertEquals(11, SourceLink.parse(root, external.toUri() + "#L12", true).line());
+        assertThrows(IllegalArgumentException.class, () -> SourceLink.parse(root, external.toString()));
+        assertThrows(IllegalArgumentException.class, () -> SourceLink.parse(root, "javascript:alert(1)", true));
+    }
     @Test void parsesLinesColumnsAndRanges() {
         var link = SourceLink.parse(root, "src/A.java:42:3");
         assertEquals(41, link.line());

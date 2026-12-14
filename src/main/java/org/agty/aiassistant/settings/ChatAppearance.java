@@ -10,6 +10,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 public final class ChatAppearance implements PersistentStateComponent<ChatAppearance.Data> {
     public static final class Data {
         public String font = "SansSerif", codeFont = "JetBrains Mono";
+        public int wheelSpeedPercent = 50;
         public int fontSize = 14, activitySize = 14, codeSize = 13, spacing = 18, inputRows = 2;
         // Swing avoids starting a Chromium GPU process in each IDE instance.
         public boolean useJcef = false;

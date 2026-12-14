@@ -64,8 +64,8 @@ public final class CodexStatus {
                             .append(field(account, "planType")).append(", ").append(field(account, "type")).append(")\n");
                 } else result.append("- **Account:** API не вернул данные\n");
             } catch (Exception e) { result.append("- **Account:** недоступен через API\n"); }
-            try { result.append("\n").append(limits(client.call("account/rateLimits/read", new JsonObject()))); }
-            catch (Exception e) { result.append("\n- Лимиты: недоступны для этого подключения или API.\n"); }
+            try { result.append(limits(client.call("account/rateLimits/read", new JsonObject()))); }
+            catch (Exception e) { result.append("- Лимиты: недоступны для этого подключения или API.\n"); }
             return result.toString();
     }
     private static String clean(String value) {

@@ -31,6 +31,8 @@ public final class ChatTranscript extends JPanel implements Disposable {
     private final ImagePreviews imagePreviews = new ImagePreviews();
     private java.util.function.Supplier<Map<String, String>> userImages = java.util.Map::of;
     public void setUserImages(java.util.function.Supplier<Map<String, String>> images) { userImages = images; }
+    private java.util.function.BooleanSupplier unrestrictedLinks = () -> false;
+    public void setUnrestrictedLinks(java.util.function.BooleanSupplier allowed) { unrestrictedLinks = allowed; }
     private final Project project;
     private final java.util.function.Supplier<Path> directory;
     private TranscriptBrowser browser;
@@ -100,6 +102,8 @@ public final class ChatTranscript extends JPanel implements Disposable {
         view.getAccessibleContext().setAccessibleName("Сообщения и ход работы ассистента");
         view.addHyperlinkListener(e -> { if (e.getEventType() == HyperlinkEvent.EventType.ACTIVATED) activate(e.getDescription()); });
         scroll.setBorder(null);
+        ChatWheelScrolling.install(scroll, () -> ChatAppearance.getInstance().getState().wheelSpeedPercent,
+                () -> view.getFontMetrics(ChatTypography.font(ChatAppearance.getInstance().getState())).getHeight());
         add(scroll, BorderLayout.CENTER);
         repaintTimer = new javax.swing.Timer(120, e -> render());
         repaintTimer.setRepeats(false);
@@ -205,6 +209,7 @@ public final class ChatTranscript extends JPanel implements Disposable {
     private void render() {
         if (disposed) return;
         selectRenderer();
+        if (browser != null) browser.wheelSpeed(ChatAppearance.getInstance().getState().wheelSpeedPercent);
         // Keep both the displayed document and its action map while selecting/copying.
         // Events still update entries; render the latest snapshot once selection is released.
         if (browser == null && view.hasSelectionOrDrag()) { renderPending = true; return; }
@@ -222,12 +227,19 @@ public final class ChatTranscript extends JPanel implements Disposable {
             Entry entry = pair.getValue();
             boolean serverRequest = pair.getKey().contains(":server:");
             if (entry.activity() && !appearance.showActivity && !(serverRequest && !entry.complete())) continue;
-            String style = entry.activity() ? "activity" : entry.title().equals("Вы") ? "user" : "assistant";
+            // Streamed and imported model messages use request:item IDs. Local command results have standalone IDs.
+            String style = entry.activity() ? "activity"
+                    : entry.title().equals("Вы") || entry.title().equals("Уточнение") ? "user"
+                    : pair.getKey().contains(":") ? "assistant" : "notice";
             // Swing's HTML CSS matcher treats a class attribute as one name.
             html.append("<div data-entry-id=\"").append(MarkdownRenderer.escape(pair.getKey())).append("\" class=\"")
-                    .append(browser != null ? "card " : "").append(style).append("\"><div class=\"title\">");
+                    .append(browser != null ? "card " : "").append(style).append("\">");
+            boolean reply = style.equals("assistant");
+            if (reply) html.append("<div class=\"replybubble\">");
+            html.append("<div class=\"title\">");
             if (entry.activity()) html.append("<a href=\"").append(markdown.action("toggle", pair.getKey())).append("\">")
                     .append(expanded.contains(pair.getKey()) ? "▾ " : "▸ ");
+            if (reply) html.append("Ответ · ");
             html.append(MarkdownRenderer.escape(entry.title())).append(entry.complete() ? "" : " · выполняется…");
             if (entry.activity()) html.append("</a>");
             else html.append(" <a class=\"copy\" href=\"").append(markdown.action(entry.artifact().isEmpty() ? "copy" : "copy-artifact", entry.artifact().isEmpty() ? entry.markdown() : entry.artifact())).append("\">Копировать</a>");
@@ -243,6 +255,7 @@ public final class ChatTranscript extends JPanel implements Disposable {
             else if (!entry.activity() || expanded.contains(pair.getKey())) html.append(markdown.render(entry.markdown()));
             else if (!entry.markdown().isBlank()) html.append("<p>").append(MarkdownRenderer.escape(preview(entry.markdown()))).append("</p>");
             if (!entry.imageArtifact().isEmpty()) html.append(imageHtml(entry.imageArtifact()));
+            if (reply) html.append("</div>");
             html.append("</div>");
         }
         html.append("</body></html>");
@@ -320,10 +333,11 @@ public final class ChatTranscript extends JPanel implements Disposable {
         try {
             if (project.getBasePath() == null) throw new IllegalArgumentException("Нет каталога проекта.");
             Path root = directory.get();
-            SourceLink target = SourceLink.parse(root, destination);
+            SourceLink target = SourceLink.parse(root, destination, unrestrictedLinks.getAsBoolean());
             ApplicationManager.getApplication().executeOnPooledThread(() -> {
                 try {
-                    if (!target.path().toRealPath().startsWith(root.toRealPath())) throw new IllegalArgumentException("Ссылка ведёт за пределы проекта.");
+                    boolean outside = !target.path().toRealPath().startsWith(root.toRealPath());
+                    if (!unrestrictedLinks.getAsBoolean() && outside) throw new IllegalArgumentException("Ссылка ведёт за пределы проекта.");
                     var file = LocalFileSystem.getInstance().refreshAndFindFileByNioFile(target.path());
                     if (file == null || file.isDirectory()) throw new IllegalArgumentException("Файл не найден: " + target.path());
                     ReadAction.nonBlocking(() -> {
@@ -334,6 +348,7 @@ public final class ChatTranscript extends JPanel implements Disposable {
                         return found.length == 0 ? -1 : found[0].getTextOffset();
                     }).inSmartMode(project).expireWith(project).finishOnUiThread(ModalityState.nonModal(), offset -> {
                         if (disposed || project.isDisposed()) return;
+                        if (outside && !unrestrictedLinks.getAsBoolean()) { status.accept("Ссылка ведёт за пределы проекта. Включите полный доступ."); return; }
                         if (offset >= 0) new OpenFileDescriptor(project, file, offset).navigate(true);
                         else {
                             new OpenFileDescriptor(project, file, target.line(), target.column()).navigate(true);

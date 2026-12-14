@@ -68,6 +68,10 @@ jobs:
           python3 scripts/generate_command_docs.py
           git diff --exit-code -- docs/CODEX_COMMANDS.md
 
+      - name: Test bundled Whisper worker without downloading models
+        shell: bash
+        run: python3 -B -m unittest discover -s scripts/tests -p test_whisper_worker.py -v
+
       - name: Test native JCEF on Linux
         if: runner.os == 'Linux'
         shell: bash

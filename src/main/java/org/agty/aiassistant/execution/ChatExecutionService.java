@@ -58,6 +58,11 @@ public final class ChatExecutionService implements Disposable {
             if (details != null && !message.imageArtifact.isEmpty()) { details.addProperty("imageArtifact", message.imageArtifact); details.remove("result"); }
             return new org.agty.aiassistant.chat.ChatEvent(event.kind(), event.id(), event.title(), message.markdown, event.complete(), message.artifact, details);
         });
+        runner.snapshotsEnabled(() -> {
+            if (project.getBasePath() == null) return true;
+            try { return new org.agty.aiassistant.settings.ProjectTaskSettings(java.nio.file.Path.of(project.getBasePath())).snapshotsEnabled(); }
+            catch (java.io.IOException error) { throw new IllegalStateException("Не удалось прочитать настройки снимков проекта: " + error.getMessage(), error); }
+        });
         com.intellij.openapi.editor.EditorFactory.getInstance().getEventMulticaster().addDocumentListener(new com.intellij.openapi.editor.event.DocumentListener() {
             @Override public void documentChanged(com.intellij.openapi.editor.event.DocumentEvent event) {
                 var file = com.intellij.openapi.fileEditor.FileDocumentManager.getInstance().getFile(event.getDocument());

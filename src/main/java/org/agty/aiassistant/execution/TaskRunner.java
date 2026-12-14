@@ -36,9 +36,42 @@ public final class TaskRunner implements AutoCloseable {
         }
     }
     private record Queued(ChatSessions.Session session, java.util.function.Supplier<ChatProvider.Request> factory, Path directory,
-                          String prompt, String question, String provider, boolean write) { }
+                          String prompt, String question, String provider, boolean write, int index) {
+        Queued at(int value) { return new Queued(session, factory, directory, prompt, question, provider, write, value); }
+    }
     private final Map<String, java.util.concurrent.ConcurrentLinkedDeque<Queued>> queued = new ConcurrentHashMap<>();
+    public record QueueMessage(String id, String text) { }
+    private final Map<String, java.util.ArrayList<String>> queueKeys = new HashMap<>();
+    private final Map<String, String> queueEditHolds = new HashMap<>();
+    public synchronized boolean queueWaitingForEdits(ChatSessions.Session session) { return queueEditHolds.containsKey(session.id); }
+    private final Map<String, Set<String>> editingQueued = new HashMap<>();
+    private java.util.ArrayList<String> keys(ChatSessions.Session session) {
+        var result = queueKeys.computeIfAbsent(session.id, key -> new java.util.ArrayList<>());
+        if (result.size() != session.queuedMessages.size()) {
+            result.clear(); for (var ignored : session.queuedMessages) result.add(UUID.randomUUID().toString());
+        }
+        return result;
+    }
+    public synchronized List<QueueMessage> queueMessages(ChatSessions.Session session) {
+        var ids = keys(session); var result = new ArrayList<QueueMessage>();
+        for (int i = 0; i < ids.size(); i++) result.add(new QueueMessage(ids.get(i), session.queuedMessages.get(i)));
+        return List.copyOf(result);
+    }
+    public synchronized int queueIndex(ChatSessions.Session session, String id) { return keys(session).indexOf(id); }
+    public synchronized boolean setQueueEditing(ChatSessions.Session session, String id, boolean editing) {
+        if (id == null) return false;
+        if (editing && !keys(session).contains(id)) return false;
+        var entries = editingQueued.computeIfAbsent(session.id, key -> new HashSet<>());
+        if (editing) entries.add(id); else entries.remove(id);
+        if (!editing && id.equals(queueEditHolds.get(session.id))) {
+            queueEditHolds.remove(session.id);
+            dispatch.accept(() -> advanceQueue(session.id));
+        }
+        return true;
+    }
     private final Map<String, Integer> queuePauses = new HashMap<>();
+    private java.util.function.BooleanSupplier snapshotsEnabled = () -> true;
+    public void snapshotsEnabled(java.util.function.BooleanSupplier enabled) { snapshotsEnabled = enabled; }
     private final ExecutorService workers = Executors.newVirtualThreadPerTaskExecutor();
     private final Map<String, Task> allTasks = new ConcurrentHashMap<>();
     private final Map<String, Task> tasks = new ConcurrentHashMap<>();
@@ -85,6 +118,13 @@ public final class TaskRunner implements AutoCloseable {
     public void consumeDenial(String sessionId, String id) {
         allTasks.values().stream().filter(task -> task.session.id.equals(sessionId)).forEach(task -> task.denials.remove(id));
     }
+    public synchronized void forgetSessions(java.util.Set<String> ids) {
+        if (allTasks.values().stream().anyMatch(task -> ids.contains(task.session.id) && task.active()))
+            throw new IllegalStateException("Нельзя удалить историю выполняющейся задачи.");
+        allTasks.entrySet().removeIf(entry -> ids.contains(entry.getValue().session.id));
+        tasks.keySet().removeAll(ids);
+        ids.forEach(queued::remove);
+    }
     public Task taskByRequest(String id) { return allTasks.get(id); }
     public Task task(String sessionId) { return tasks.get(sessionId); }
     public synchronized Task start(ChatSessions.Session session, ChatProvider.Request request, Path directory,
@@ -97,6 +137,7 @@ public final class TaskRunner implements AutoCloseable {
         Task previous = tasks.get(session.id);
         if (previous != null && previous.active()) throw new IllegalStateException("В этом чате уже выполняется задача.");
         Path canonical = directory.toRealPath();
+        session.touch();
         Task task = new Task(session, request, question, provider, canonical);
         tasks.put(session.id, task); allTasks.put(task.id, task);
         append(session, "Вы", question);
@@ -109,9 +150,10 @@ public final class TaskRunner implements AutoCloseable {
                                      String prompt, String question, String provider, boolean write) throws Exception {
         if (closed) throw new IllegalStateException("Проект закрыт.");
         Task current = tasks.get(session.id);
-        if ((current == null || !current.active()) && !queuePauses.containsKey(session.id)) { start(session, factory.get(), directory, prompt, question, provider, write); return; }
-        queued.computeIfAbsent(session.id, key -> new java.util.concurrent.ConcurrentLinkedDeque<>()).add(new Queued(session, factory, directory, prompt, question, provider, write));
-        session.queuedMessages.add(question); if (current != null) publish(current);
+        if ((current == null || !current.active()) && !queuePauses.containsKey(session.id) && !session.queuePaused && session.queuedMessages.isEmpty()) { start(session, factory.get(), directory, prompt, question, provider, write); return; }
+        queued.computeIfAbsent(session.id, key -> new java.util.concurrent.ConcurrentLinkedDeque<>()).add(new Queued(session, factory, directory, prompt, question, provider, write, session.queuedMessages.size()));
+        keys(session).add(UUID.randomUUID().toString());
+        session.touch(); session.queuedMessages.add(question); if (current != null) publish(current);
     }
     public int queuedCount(String sessionId) { var queue = queued.get(sessionId); return queue == null ? 0 : queue.size(); }
     /** Hold dispatch across the queue inspector, including a completion racing with opening it. */
@@ -127,30 +169,84 @@ public final class TaskRunner implements AutoCloseable {
             }
         };
     }
+    public synchronized void setQueuePaused(ChatSessions.Session session, boolean paused) {
+        session.queuePaused = paused; session.touch();
+        var task = tasks.get(session.id); if (task != null) publish(task);
+        if (!paused) dispatch.accept(() -> advanceQueue(session.id));
+    }
     public synchronized List<String> queuedMessages(ChatSessions.Session session) { return List.copyOf(session.queuedMessages); }
     public synchronized void removeQueued(ChatSessions.Session session, int index) {
         if (!queuePauses.containsKey(session.id)) throw new IllegalStateException("Сначала приостановите очередь.");
         if (index < 0 || index >= session.queuedMessages.size()) return;
-        var queue = queued.get(session.id);
-        if (queue != null) {
-            var pending = List.copyOf(queue);
-            int runnableIndex = index - (session.queuedMessages.size() - pending.size());
-            if (runnableIndex >= 0 && runnableIndex < pending.size()) queue.remove(pending.get(runnableIndex));
-        }
+        updatePending(session, q -> q.index == index ? null : q.at(q.index > index ? q.index - 1 : q.index));
+        String removedKey = keys(session).remove(index);
+        setQueueEditing(session, removedKey, false);
         session.queuedMessages.remove(index);
         var task = tasks.get(session.id); if (task != null) publish(task);
+    }
+    private void updatePending(ChatSessions.Session session, java.util.function.UnaryOperator<Queued> change) {
+        var queue = queued.get(session.id);
+        if (queue == null) return;
+        var replacement = new java.util.concurrent.ConcurrentLinkedDeque<Queued>();
+        for (var entry : queue) { var updated = change.apply(entry); if (updated != null) replacement.add(updated); }
+        queued.put(session.id, replacement);
+    }
+    public synchronized void editQueued(ChatSessions.Session session, int index, String question) {
+        if (!queuePauses.containsKey(session.id)) throw new IllegalStateException("Сначала приостановите очередь.");
+        if (question.isBlank()) throw new IllegalArgumentException("Текст задачи не должен быть пустым.");
+        if (index < 0 || index >= session.queuedMessages.size()) throw new IllegalArgumentException("Задача уже удалена.");
+        updatePending(session, q -> {
+            if (q.index != index) return q;
+            String prompt;
+            if (q.prompt.equals(q.question)) prompt = question;
+            else {
+                String original = UserMessageEnvelope.extract(q.prompt);
+                if (original == null || !original.equals(q.question)) throw new IllegalStateException("Не удалось обновить контекст задачи; извлеките её в черновик.");
+                String body = q.prompt.substring(q.prompt.indexOf('\n') + 1);
+                prompt = UserMessageEnvelope.wrap(body.substring(0, body.length() - original.length()), question);
+            }
+            return new Queued(q.session, q.factory, q.directory, prompt, question, q.provider, q.write, q.index);
+        });
+        session.queuedMessages.set(index, question); session.touch();
+    }
+    public synchronized void moveQueued(ChatSessions.Session session, int from, int to) {
+        if (!queuePauses.containsKey(session.id)) throw new IllegalStateException("Сначала приостановите очередь.");
+        if (from < 0 || to < 0 || from >= session.queuedMessages.size() || to >= session.queuedMessages.size()) return;
+        updatePending(session, q -> q.at(q.index == from ? to : from < to && q.index > from && q.index <= to ? q.index - 1
+                : from > to && q.index >= to && q.index < from ? q.index + 1 : q.index));
+        var queue = queued.get(session.id);
+        if (queue != null) {
+            var sorted = queue.stream().sorted(java.util.Comparator.comparingInt(Queued::index)).toList();
+            queued.put(session.id, new java.util.concurrent.ConcurrentLinkedDeque<>(sorted));
+        }
+        var ids = keys(session); ids.add(to, ids.remove(from));
+        session.queuedMessages.add(to, session.queuedMessages.remove(from)); session.touch();
     }
     public void steer(String sessionId, String prompt) {
         steer(sessionId, prompt, prompt, null);
     }
     public void steer(String sessionId, String prompt, String question, ChatProvider.Request preparedRequest) {
+        steer(sessionId, prompt, question, preparedRequest, null);
+    }
+    public void steer(String sessionId, String prompt, String question, ChatProvider.Request preparedRequest, Runnable completed) {
         Task task = tasks.get(sessionId);
-        if (task == null || !task.active()) throw new IllegalStateException("Нет активной задачи.");
+        if (task == null || !task.active()) {
+            if (completed != null) { dispatch.accept(completed); return; }
+            throw new IllegalStateException("Нет активной задачи.");
+        }
         workers.submit(() -> {
             try {
+                if (!task.active() || tasks.get(sessionId) != task) {
+                    if (completed != null) dispatch.accept(completed);
+                    return;
+                }
                 (preparedRequest == null ? task.request : preparedRequest).steer(prompt);
-                dispatch.accept(() -> { append(task.session, "Уточнение", question); publish(task); });
-            } catch (Exception e) { dispatch.accept(() -> { task.status = "Уточнение не доставлено: " + e.getMessage(); publish(task); }); }
+                dispatch.accept(() -> { task.session.touch(); append(task.session, "Уточнение", question); publish(task); });
+            } catch (Exception e) { dispatch.accept(() -> {
+                task.status = "Уточнение не доставлено: " + e.getMessage(); publish(task);
+                // A server can close its turn before the completion event reaches the UI.
+                if (completed != null) completed.run();
+            }); }
         });
     }
     private void execute(Task task, Path directory, String prompt, boolean write) {
@@ -175,15 +271,22 @@ public final class TaskRunner implements AutoCloseable {
                 }
             }
             if (task.cancelled) throw new CancellationException();
-            if (write) task.workspace = org.agty.aiassistant.changes.WorkspaceChanges.capture(directory);
+            if (write && snapshotsEnabled.getAsBoolean()) {
+                task.workspace = org.agty.aiassistant.changes.WorkspaceChanges.targeted(directory);
+                task.changeWarning = "Учёт только заявленных изменений файлов. Без исходного снимка до подтверждения автоматический откат недоступен; изменения произвольных команд не инвентаризируются.";
+            }
             if (task.cancelled || closed) throw new CancellationException();
+            if (write) dispatch.accept(() -> { task.status = "Выполняется"; publish(task); });
             task.request.run(directory, prompt, event -> {
-                if (task.workspace != null && event.complete() && event.details() != null
-                        && event.details().has("type") && event.details().get("type").getAsString().equals("fileChange"))
-                    task.workspace.report(event.id(), event.details());
+                if (task.workspace != null && event.details() != null
+                        && event.details().has("type") && event.details().get("type").getAsString().equals("fileChange")) {
+                    if (event.complete()) task.workspace.report(event.id(), event.details());
+                    else task.workspace.plan(event.id(), event.details());
+                }
                 var prepared = eventProcessor.apply(event);
                 dispatch.accept(() -> reduce(task, prepared));
             });
+            if (task.workspace != null) dispatch.accept(() -> { task.status = "Сохранение снимка изменённых файлов…"; publish(task); });
             collectChanges(task);
             task.finishedDurationMillis = task.elapsedMillis();
             dispatch.accept(() -> finish(task, task.cancelled ? State.CANCELLED : task.failed ? State.FAILED : State.SUCCEEDED, task.cancelled ? "Остановлено" : task.failed ? task.status : "Готово"));
@@ -224,7 +327,10 @@ public final class TaskRunner implements AutoCloseable {
     }
     private void collectChanges(Task task) {
         if (task.workspace != null) {
-            try { task.workspace.finish(); }
+            try {
+                task.workspace.finish();
+                if (task.workspace.snapshotLimited()) task.changeWarning = "Учёт изменений ограничен временем: часть файлов может отсутствовать в списке; автоматический откат доступен только при достоверных снимках.";
+            }
             catch (Exception e) { task.changeWarning = "Не удалось зафиксировать версии: " + e.getMessage(); }
         }
     }
@@ -311,16 +417,25 @@ public final class TaskRunner implements AutoCloseable {
         if (closed || queuePauses.containsKey(sessionId) || current != null
                 && (current.active() || current.state != State.SUCCEEDED)) return;
         var queue = queued.get(sessionId);
-        var next = queue == null ? null : queue.poll();
-        if (next == null) return;
-        int index = next.session.queuedMessages.size() - queue.size() - 1;
+        var next = queue == null ? null : queue.peek();
+        if (next == null || next.session.queuePaused) return;
+        String nextKey = keys(next.session).get(next.index);
+        if (editingQueued.getOrDefault(sessionId, Set.of()).contains(nextKey)) {
+            queueEditHolds.put(sessionId, nextKey);
+            next.session.touch();
+            if (current != null) { current.status = "Очередь на паузе: следующая задача редактируется."; publish(current); }
+            return;
+        }
+        queue.poll();
+        int index = next.index;
         boolean removed = false;
         try {
             var request = next.factory.get();
-            if (index >= 0) { next.session.queuedMessages.remove(index); removed = true; }
+            if (index >= 0) { keys(next.session).remove(index); next.session.queuedMessages.remove(index); removed = true;
+                updatePending(next.session, q -> q.at(q.index > index ? q.index - 1 : q.index)); }
             startTask(next.session, request, next.directory, next.prompt, next.question, next.provider, next.write, false);
         } catch (Exception e) {
-            if (removed) next.session.queuedMessages.add(index, next.question);
+            if (removed) { keys(next.session).add(index, nextKey); next.session.queuedMessages.add(index, next.question); }
             queued.remove(sessionId);
             append(next.session, "Очередь", "Не удалось запустить сообщение; подготовленные сообщения сохранены в /queue: " + e.getMessage());
             if (current != null) publish(current);
@@ -336,10 +451,18 @@ public final class TaskRunner implements AutoCloseable {
         if (task == null || !task.active() || !task.pending.containsKey(requestId))
             throw new IllegalStateException("Запрос больше не ожидает ответа.");
         // Remove before the asynchronous write so repeated clicks cannot send a second answer.
-        task.pending.remove(requestId);
+        var pendingRequest = task.pending.remove(requestId);
         task.state = task.pending.isEmpty() ? State.RUNNING : State.WAITING_USER; publish(task);
         workers.submit(() -> {
             try {
+                if (task.workspace != null && pendingRequest != null
+                        && pendingRequest.has("method") && pendingRequest.get("method").getAsString().equals("item/fileChange/requestApproval")
+                        && answer.has("decision") && answer.get("decision").isJsonPrimitive()
+                        && answer.get("decision").getAsString().startsWith("accept")) {
+                    dispatch.accept(() -> { task.status = "Сохранение снимка исходных файлов…"; publish(task); });
+                    try { task.workspace.captureBeforeApproval(pendingRequest.getAsJsonObject("params").get("itemId").getAsString()); }
+                    catch (Exception error) { task.changeWarning = "Исходный снимок сохранён не полностью; автоматический откат затронутых файлов может быть недоступен."; }
+                }
                 task.request.respond(requestId, answer);
                 dispatch.accept(() -> {
                     if (!task.active()) return;

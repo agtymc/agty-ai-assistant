@@ -26,8 +26,9 @@ public final class CodexConfigurable implements Configurable {
 
     @Override public JComponent createComponent() {
         path = new TextFieldWithBrowseButton();
-        path.addBrowseFolderListener(null, new FileChooserDescriptor(true, false, false, false, false, false)
-                .withTitle("Выберите исполняемый файл Codex"));
+        path.addBrowseFolderListener(new com.intellij.openapi.ui.TextBrowseFolderListener(
+                new FileChooserDescriptor(true, false, false, false, false, false)
+                        .withTitle("Выберите исполняемый файл Codex")));
         check = new JButton("Проверить Codex");
         result = org.agty.aiassistant.ui.PlainText.label("Проверка запускает только codex --version.");
         check.addActionListener(e -> probe());

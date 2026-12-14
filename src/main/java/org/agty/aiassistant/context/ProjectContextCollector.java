@@ -28,6 +28,10 @@ public final class ProjectContextCollector {
                 (com.intellij.openapi.util.Computable<CollectedContext>) () -> collect(project, root, policy, FileEditorManager.getInstance(project).getSelectedTextEditor()));
     }
 
+    public static CollectedContext currentFile(Project project, Path root, ProjectAccessPolicy policy) {
+        return ApplicationManager.getApplication().runReadAction(
+                (com.intellij.openapi.util.Computable<CollectedContext>) () -> collect(project, root, policy, FileEditorManager.getInstance(project).getSelectedTextEditor(), true));
+    }
     public static CollectedContext editor(Project project, Path root, ProjectAccessPolicy policy, Editor editor) {
         return ApplicationManager.getApplication().runReadAction(
                 (com.intellij.openapi.util.Computable<CollectedContext>) () -> collect(project, root, policy, editor));
@@ -81,7 +85,8 @@ public final class ProjectContextCollector {
         return new CollectedContext(List.copyOf(items), List.copyOf(notes));
     }
 
-    private static CollectedContext collect(Project project, Path root, ProjectAccessPolicy policy, Editor editor) {
+    private static CollectedContext collect(Project project, Path root, ProjectAccessPolicy policy, Editor editor) { return collect(project, root, policy, editor, false); }
+    private static CollectedContext collect(Project project, Path root, ProjectAccessPolicy policy, Editor editor, boolean wholeFile) {
         List<ContextItem> items = new ArrayList<>();
         List<String> notes = new ArrayList<>();
         if (editor == null) {
@@ -102,8 +107,9 @@ public final class ProjectContextCollector {
         }
         String relative = relative(root, filePath);
         var selection = editor.getSelectionModel();
-        int start = selection.hasSelection() ? selection.getSelectionStart() : 0;
-        int end = selection.hasSelection() ? selection.getSelectionEnd() : document.getTextLength();
+        boolean selected = !wholeFile && selection.hasSelection();
+        int start = selected ? selection.getSelectionStart() : 0;
+        int end = selected ? selection.getSelectionEnd() : document.getTextLength();
         if (start == end) {
             notes.add("Активный файл пуст или выделение пустое.");
             return new CollectedContext(List.copyOf(items), List.copyOf(notes));
@@ -115,7 +121,7 @@ public final class ProjectContextCollector {
         int startLine = document.getLineNumber(start) + 1;
         int endLine = document.getLineNumber(Math.max(start, end - 1)) + 1;
         boolean unsaved = FileDocumentManager.getInstance().isDocumentUnsaved(document);
-        String title = selection.hasSelection() ? "Выделение в редакторе" : unsaved ? "Несохранённый активный файл" : "Активный файл";
+        String title = selected ? "Выделение в редакторе" : unsaved ? "Несохранённый активный файл" : "Активный файл";
         items.add(new ContextItem(title, relative, startLine, endLine, document.getText().substring(start, end)));
         return new CollectedContext(List.copyOf(items), List.copyOf(notes));
     }

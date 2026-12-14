@@ -25,19 +25,58 @@ public final class WorkspaceChanges implements AutoCloseable {
     private final Map<String, JsonObject> items = new LinkedHashMap<>();
     private final Set<String> edited = ConcurrentHashMap.newKeySet();
     private final List<Change> changes = new ArrayList<>();
+    private long scanBudgetNanos = java.util.concurrent.TimeUnit.SECONDS.toNanos(2);
+    private long scanStarted;
+    private boolean limited;
+    public boolean snapshotLimited() { return limited; }
+    private boolean withinBudget() {
+        if (System.nanoTime() - scanStarted < scanBudgetNanos && !Thread.currentThread().isInterrupted()) return true;
+        limited = true; inventoryComplete = false; return false;
+    }
+    private boolean targeted;
+    private final Map<String, JsonObject> planned = new LinkedHashMap<>();
+    /** No project traversal: collect only explicit file-change paths. */
+    public static WorkspaceChanges targeted(Path directory) throws IOException {
+        var tracker = new WorkspaceChanges(directory.toRealPath(), Files.createTempDirectory("agty-task-versions-"));
+        tracker.targeted = true; tracker.inventoryComplete = false; tracker.scanStarted = System.nanoTime();
+        return tracker;
+    }
+    public synchronized void plan(String itemId, JsonObject item) {
+        if (item != null && item.has("changes")) planned.put(itemId, item.deepCopy());
+    }
+    /** Called while the server is waiting for approval, before its response releases the write. */
+    public synchronized void captureBeforeApproval(String itemId) throws IOException {
+        var item = planned.get(itemId);
+        if (item == null || items.containsKey(itemId)) return;
+        scanStarted = System.nanoTime();
+        for (var element : item.getAsJsonArray("changes")) {
+            var change = element.getAsJsonObject();
+            capturePath(change.get("path").getAsString());
+            var kind = change.getAsJsonObject("kind");
+            if (kind != null && kind.has("move_path") && !kind.get("move_path").isJsonNull()) capturePath(kind.get("move_path").getAsString());
+        }
+    }
+    private void capturePath(String name) throws IOException {
+        Path path = safe(name); String relative = relative(path);
+        if (eligible(relative) && !baseline.containsKey(relative)) baseline.put(relative, version(path));
+    }
     private boolean inventoryComplete = true;
     private long stored;
     private static final long MAX_BYTES = 256L * 1024 * 1024;
-    private static final Set<String> EXCLUDED = Set.of(".git", ".idea", ".gradle", "build", "node_modules", ".venv", "venv", ".intellijPlatform", "out", "target", "__pycache__");
+    private static final Set<String> EXCLUDED = Set.of(".git", ".agty", ".idea", ".gradle", "build", "node_modules", ".venv", "venv", ".intellijPlatform", "out", "target", "__pycache__");
     private WorkspaceChanges(Path root, Path stash) { this.root = root; this.stash = stash; }
-    public static WorkspaceChanges capture(Path directory) throws IOException {
+    public static WorkspaceChanges capture(Path directory) throws IOException { return capture(directory, java.time.Duration.ofSeconds(2)); }
+    public static WorkspaceChanges capture(Path directory, java.time.Duration budget) throws IOException {
         var tracker = new WorkspaceChanges(directory.toRealPath(), Files.createTempDirectory("agty-task-versions-"));
+        tracker.scanBudgetNanos = Math.max(0, budget.toNanos()); tracker.scanStarted = System.nanoTime();
         try {
             Files.walkFileTree(tracker.root, new SimpleFileVisitor<>() {
                 @Override public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) {
+                    if (!tracker.withinBudget()) return FileVisitResult.TERMINATE;
                     return !dir.equals(tracker.root) && EXCLUDED.contains(dir.getFileName().toString()) ? FileVisitResult.SKIP_SUBTREE : FileVisitResult.CONTINUE;
                 }
                 @Override public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
+                    if (!tracker.withinBudget()) return FileVisitResult.TERMINATE;
                     if (EXCLUDED.contains(file.getFileName().toString())) return FileVisitResult.CONTINUE;
                     if (tracker.baseline.size() >= 100_000) { tracker.inventoryComplete = false; return FileVisitResult.TERMINATE; }
                     tracker.baseline.put(tracker.relative(file), tracker.version(file)); return FileVisitResult.CONTINUE;
@@ -84,7 +123,7 @@ public final class WorkspaceChanges implements AutoCloseable {
     }
     private Version version(Path file) throws IOException {
         if (!Files.exists(file, LinkOption.NOFOLLOW_LINKS)) return new Version(false, null, "", true);
-        if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) return new Version(true, null, "", false);
+        if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS) || !withinBudget()) return new Version(true, null, "", false);
         Path copy = null; String hash = "";
         try {
             try {
@@ -94,11 +133,11 @@ public final class WorkspaceChanges implements AutoCloseable {
             long size = Files.size(file);
             if (size > MAX_BYTES - stored) return new Version(true, null, "", false);
             FileMetadata.capture(file); // reject EFS/special metadata before any plaintext is read or persisted
-            hash = hash(file);
+            hash = snapshotHash(file);
             copy = Files.createTempFile(stash, "version-", ".bin");
-            copyBounded(file, copy, MAX_BYTES - stored);
+            copyBounded(file, copy, MAX_BYTES - stored, () -> withinBudget());
             stored += Files.size(copy);
-            return new Version(true, copy, hash, hash.equals(hash(copy)) && hash.equals(hash(file)) && mode(copy).equals(mode(file)), mode(file));
+            return new Version(true, copy, hash, hash.equals(snapshotHash(copy)) && hash.equals(snapshotHash(file)) && mode(copy).equals(mode(file)), mode(file));
         } catch (IOException e) {
             // Unsupported ACL/streams/privileged metadata remove only this file's right to automatic undo.
             // A project can still run a task and show other, fully captured files.
@@ -107,12 +146,15 @@ public final class WorkspaceChanges implements AutoCloseable {
         }
     }
     private static String mode(Path path) throws IOException { return FileMetadata.fingerprint(path); }
-    private static String hash(Path path) throws IOException {
+    private String snapshotHash(Path path) throws IOException { return hash(path, this::withinBudget); }
+    private static String hash(Path path) throws IOException { return hash(path, () -> true); }
+    private static String hash(Path path, java.util.function.BooleanSupplier allowed) throws IOException {
         try {
             var digest = MessageDigest.getInstance("SHA-256");
             try (var input = Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS)) {
                 byte[] buffer = new byte[65536]; int count; long total = 0;
                 while ((count = input.read(buffer)) >= 0) {
+                    if (!allowed.getAsBoolean()) throw new IOException("Исчерпан бюджет снимка изменений.");
                     total += count; if (total > MAX_BYTES) throw new IOException("Файл превышает лимит снимка 256 MiB.");
                     digest.update(buffer, 0, count);
                 }
@@ -135,9 +177,11 @@ public final class WorkspaceChanges implements AutoCloseable {
         return StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(bytes(version))).toString();
     }
     public synchronized void finish() throws IOException {
+        scanStarted = System.nanoTime();
         changes.clear();
         Map<String, String> expected = new HashMap<>(); Set<String> unproven = new HashSet<>();
         Map<String, String> sourceForTarget = new LinkedHashMap<>(); Map<String, String> patches = new HashMap<>();
+        Map<String, String> reportedKinds = new HashMap<>();
         for (var item : items.values()) for (var element : item.getAsJsonArray("changes")) {
             var change = element.getAsJsonObject();
             try {
@@ -145,6 +189,7 @@ public final class WorkspaceChanges implements AutoCloseable {
                 var kind = change.getAsJsonObject("kind"); String type = kind.get("type").getAsString();
                 String target = kind.has("move_path") && !kind.get("move_path").isJsonNull() ? relative(safe(kind.get("move_path").getAsString())) : source;
                 String patch = change.get("diff").getAsString();
+                reportedKinds.put(target, type);
                 String origin = sourceForTarget.getOrDefault(source, source);
                 if (!source.equals(target) && sourceForTarget.containsKey(source)) {
                     // An overwritten intermediate destination has its own user baseline. A flattened
@@ -168,7 +213,9 @@ public final class WorkspaceChanges implements AutoCloseable {
             String target = pair.getKey(), source = pair.getValue();
             Version before = original(source), after = version(safe(target)), targetBefore = original(target);
             boolean rename = !source.equals(target);
-            Operation operation = rename ? Operation.RENAME : !before.exists ? Operation.CREATE : !after.exists ? Operation.DELETE : Operation.MODIFY;
+            Operation operation = rename ? Operation.RENAME : targeted && !baseline.containsKey(source)
+                    ? "add".equals(reportedKinds.get(target)) ? Operation.CREATE : "delete".equals(reportedKinds.get(target)) ? Operation.DELETE : Operation.MODIFY
+                    : !before.exists ? Operation.CREATE : !after.exists ? Operation.DELETE : Operation.MODIFY;
             boolean proven = !unproven.contains(target) && before.trustworthy && after.trustworthy && targetBefore.trustworthy
                     && !edited.contains(source) && !edited.contains(target);
             try { proven &= expected.containsKey(target) && expected.get(target).equals(text(after)); }
@@ -176,6 +223,7 @@ public final class WorkspaceChanges implements AutoCloseable {
             if (rename) proven &= !Files.exists(safe(source), LinkOption.NOFOLLOW_LINKS);
             changes.add(new Change(source, target, operation, before, after, targetBefore, patches.get(target), proven));
         }
+        if (targeted) return;
         // Shell tools can change files without emitting fileChange items. Show those bytes too,
         // but never infer ownership over concurrent edits merely from a before/after difference.
         Set<String> reported = new HashSet<>();
@@ -183,9 +231,11 @@ public final class WorkspaceChanges implements AutoCloseable {
         Set<String> observed = new LinkedHashSet<>(baseline.keySet());
         Files.walkFileTree(root, new SimpleFileVisitor<>() {
             @Override public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) {
+                if (!withinBudget()) return FileVisitResult.TERMINATE;
                 return !dir.equals(root) && EXCLUDED.contains(dir.getFileName().toString()) ? FileVisitResult.SKIP_SUBTREE : FileVisitResult.CONTINUE;
             }
             @Override public FileVisitResult visitFile(Path path, BasicFileAttributes attrs) {
+                if (!withinBudget()) return FileVisitResult.TERMINATE;
                 String name = relative(path);
                 if (eligible(name) && observed.size() < 100_000) observed.add(name);
                 return FileVisitResult.CONTINUE;
@@ -193,13 +243,14 @@ public final class WorkspaceChanges implements AutoCloseable {
             @Override public FileVisitResult visitFileFailed(Path path, IOException e) { inventoryComplete = false; return FileVisitResult.CONTINUE; }
         });
         for (String name : observed) {
+            if (!withinBudget()) break;
             if (reported.contains(name) || !eligible(name)) continue;
             Version before = original(name);
             Path path;
             try { path = safe(name); } catch (IOException e) { continue; }
             boolean exists = Files.exists(path, LinkOption.NOFOLLOW_LINKS);
             if (exists == before.exists && (!exists || Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)
-                    && !before.sha256.isEmpty() && Files.size(path) <= MAX_BYTES && hash(path).equals(before.sha256) && (!before.trustworthy || mode(path).equals(before.mode)))) continue;
+                    && !before.sha256.isEmpty() && Files.size(path) <= MAX_BYTES && snapshotHash(path).equals(before.sha256) && (!before.trustworthy || mode(path).equals(before.mode)))) continue;
             Version after = version(path);
             Operation operation = !before.exists ? Operation.CREATE : !after.exists ? Operation.DELETE : Operation.MODIFY;
             changes.add(new Change(name, name, operation, before, after, before, "", false));
@@ -298,12 +349,14 @@ public final class WorkspaceChanges implements AutoCloseable {
         if (value.length > limit) throw new IOException("Результат превышает безопасный лимит " + limit / (1024 * 1024) + " MiB.");
         return value;
     }
-    private static void copyBounded(Path source, Path target, long limit) throws IOException {
+    private static void copyBounded(Path source, Path target, long limit) throws IOException { copyBounded(source, target, limit, () -> true); }
+    private static void copyBounded(Path source, Path target, long limit, java.util.function.BooleanSupplier allowed) throws IOException {
         var access = FileMetadata.capture(source);
         try (var input = Files.newInputStream(source, LinkOption.NOFOLLOW_LINKS);
              var output = Files.newOutputStream(target, StandardOpenOption.TRUNCATE_EXISTING)) {
             byte[] buffer = new byte[65536]; int count; long total = 0;
             while ((count = input.read(buffer)) >= 0) {
+                if (!allowed.getAsBoolean()) throw new IOException("Исчерпан бюджет снимка изменений.");
                 total += count; if (total > limit) throw new IOException("Снимок превысил лимит 256 MiB.");
                 output.write(buffer, 0, count);
             }

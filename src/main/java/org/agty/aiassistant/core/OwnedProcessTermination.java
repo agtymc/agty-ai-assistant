@@ -6,11 +6,13 @@ import java.util.concurrent.*;
 /** Completion means the OS has released the process, not just published an exit code. */
 final class OwnedProcessTermination {
     private final Process process;
+    private final String label;
     private final CompletableFuture<Void> exited = new CompletableFuture<>();
     private boolean stopped;
 
-    OwnedProcessTermination(Process process) {
-        this.process = process;
+    OwnedProcessTermination(Process process) { this(process, "Codex"); }
+    OwnedProcessTermination(Process process, String label) {
+        this.process = process; this.label = label;
         // Windows' timed Process.waitFor has an exit-code fast path. Its untimed variant
         // always waits on the native process handle, including termination cleanup of cwd.
         Thread.startVirtualThread(() -> {
@@ -36,10 +38,10 @@ final class OwnedProcessTermination {
             if (!await(exited, System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(500), interrupted)) {
                 process.destroyForcibly();
                 if (!await(exited, System.nanoTime() + TimeUnit.SECONDS.toNanos(2), interrupted))
-                    throw new IllegalStateException("ОС не подтвердила завершение процесса Codex.");
+                    throw new IllegalStateException("ОС не подтвердила завершение процесса " + label + ".");
             }
             closeStreams();
-            if (!childrenStopped) throw new IllegalStateException("ОС не подтвердила завершение дочерних процессов Codex.");
+            if (!childrenStopped) throw new IllegalStateException("ОС не подтвердила завершение дочерних процессов " + label + ".");
             stopped = true;
         } finally { if (interrupted[0]) Thread.currentThread().interrupt(); }
     }

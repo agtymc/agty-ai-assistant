@@ -49,7 +49,7 @@ public final class CodexChatProvider implements ChatProvider {
     @Override public String name() { return "Codex"; }
     @Override public Request newRequest(RequestOptions options) {
         if (options.mode() == RequestOptions.Mode.PLAN && !experimental)
-            throw new IllegalStateException("Этот режим или тип вложений ещё не поддерживается.");
+            throw new IllegalStateException("Режим планирования требует экспериментального API Codex. Включите экспериментальный режим или выключите планирование.");
         return ChatProvider.scoped(createRequest(options.sessionId(), options.access() != RequestOptions.Access.READ_ONLY,
                 options.model(), options.effort(), options.fork(), options.access() == RequestOptions.Access.FULL,
                 options.interactiveApprovals(), options.mode(), options.reviewTarget(), options.compact(), false, options.serviceTier(), options.cyberAccessProgram(), options.attachments()), options);
@@ -125,6 +125,8 @@ public final class CodexChatProvider implements ChatProvider {
                 CodexSessionClient.Subscription subscription = connection.subscribe();
                 boolean turnSettled = false;
                 boolean turnSubmitted = false;
+                boolean repairingPlanMode = false;
+                CodexSessionClient repairConnection = null;
                 try {
                     client = connection;
                     if (cancelled) throw new CancellationException();
@@ -157,6 +159,24 @@ public final class CodexChatProvider implements ChatProvider {
                         params = new JsonObject(); params.addProperty("threadId", sessionId); params.addProperty("excludeTurns", true);
                     } else CodexUserInput.configure(params);
                     var thread = connection.call(sessionId.isBlank() ? "thread/start" : forkForModel ? "thread/fork" : "thread/resume", params);
+                    // A native thread retains Plan when the experimental turn override is omitted.
+                    // Only this repair needs the experimental wire capability; UI features remain disabled.
+                    if (!experimental && !observe && !compact && reviewTarget == null
+                            && thread.has("collaborationMode") && thread.get("collaborationMode").isJsonObject()
+                            && CodexStream.string(thread.getAsJsonObject("collaborationMode"), "mode").equals("plan")) {
+                        events.accept(ChatEvent.simple(ChatEvent.Kind.STATUS, "Переключение сессии из планирования в рабочий режим…"));
+                        String retainedId = thread.getAsJsonObject("thread").get("id").getAsString();
+                        subscription.close();
+                        if (pool == null) connection.close();
+                        connection = new CodexSessionClient(serverCommand, directory, () -> cancelled, true);
+                        repairingPlanMode = true;
+                        repairConnection = connection;
+                        client = connection;
+                        subscription = connection.subscribe();
+                        connection.readThread(retainedId, directory, false);
+                        var resume = params.deepCopy(); resume.addProperty("threadId", retainedId);
+                        thread = connection.call("thread/resume", resume);
+                    }
                     // review/start and compact/start inherit native settings and do not carry turn sandboxPolicy.
                     if (reviewTarget != null || compact) verifyReadOnlyScope(thread, directory);
                     String actualModel = CodexStream.string(thread, "model");
@@ -188,9 +208,10 @@ public final class CodexChatProvider implements ChatProvider {
                         turn.addProperty("cyberAccessProgram", cyberAccessProgram);
                     }
                     if (!effort.isBlank()) turn.addProperty("effort", effort);
-                    if (experimental) {
+                    if (experimental || repairingPlanMode) {
                         var collaboration = new JsonObject(); collaboration.addProperty("mode", mode == RequestOptions.Mode.PLAN ? "plan" : "default");
                         var settings = new JsonObject(); settings.addProperty("model", actualModel);
+                        settings.add("developer_instructions", com.google.gson.JsonNull.INSTANCE);
                         if (!effort.isBlank()) settings.addProperty("reasoning_effort", effort);
                         collaboration.add("settings", settings); turn.add("collaborationMode", collaboration);
                     }
@@ -238,7 +259,11 @@ public final class CodexChatProvider implements ChatProvider {
                             invalidateServerRequests(events);
                             subscription.close(); connection.close();
                             ReconnectResult recovered = reconnect(directory, params, id, turnId, stream, events, disconnected);
-                            if (recovered.completed()) { turnSettled = true; return; }
+                            if (recovered.completed()) {
+                                turnSettled = true;
+                                if (!compact && !observe && reviewTarget == null && !stream.hasAssistantOutput()) throw missingAnswer();
+                                return;
+                            }
                             connection = recovered.connection();
                             client = connection;
                             subscription = recovered.subscription();
@@ -286,6 +311,10 @@ public final class CodexChatProvider implements ChatProvider {
                         }
                         if (CodexStream.string(notification, "method").equals("turn/completed")) turnSettled = true;
                         ChatEvent event = stream.parse(notification);
+                        if (event.kind() == ChatEvent.Kind.DONE && !compact && !observe && reviewTarget == null && !stream.hasAssistantOutput()) {
+                            events.accept(ChatEvent.simple(ChatEvent.Kind.STATUS, "Проверка итогового ответа…"));
+                            recoverFinalAnswer(connection, directory, id, turnId, p.getAsJsonObject("turn"), stream, events);
+                        }
                         events.accept(event);
                         if (event.kind() == ChatEvent.Kind.ERROR) throw new IllegalStateException(event.text());
                         if (event.kind() == ChatEvent.Kind.DONE) return;
@@ -309,8 +338,10 @@ public final class CodexChatProvider implements ChatProvider {
                         client = null;
                         invalidateServerRequests(cleanupEvents);
                         subscription.close();
-                        try { if (pool == null) connection.close(); }
-                        finally { activeThreadId = ""; activeTurnId = ""; }
+                        try {
+                            if (pool == null) connection.close();
+                            if (repairConnection != null) repairConnection.close();
+                        } finally { activeThreadId = ""; activeTurnId = ""; }
                     }
                 }
             }
@@ -410,6 +441,25 @@ public final class CodexChatProvider implements ChatProvider {
         events.accept(ChatEvent.simple(ChatEvent.Kind.STATUS,
                 "Не удалось подтвердить остановку turn; процесс этого проекта завершён. Другие чаты восстановят наблюдение без повторной отправки задач."));
     }
+    private static void recoverFinalAnswer(CodexSessionClient connection, Path directory, String threadId, String turnId,
+                                           JsonObject completed, CodexStream stream, Consumer<ChatEvent> events) throws Exception {
+        replayAnswerItems(completed, stream, events);
+        if (!stream.hasAssistantOutput()) replayAnswerItems(findTurn(connection.readThread(threadId, directory, true), turnId), stream, events);
+        if (!stream.hasAssistantOutput()) throw missingAnswer();
+    }
+    private static java.io.IOException missingAnswer() {
+        return new java.io.IOException("Codex завершил задачу без текста ответа. Проверьте историю сессии. Автоматический повтор не выполнен: файлы могли быть изменены.");
+    }
+    private static void replayAnswerItems(JsonObject turn, CodexStream stream, Consumer<ChatEvent> events) {
+        if (turn == null) return;
+        for (var event : stream.replay(turn)) {
+            if (event.kind() == ChatEvent.Kind.DONE) continue;
+            if (event.details() != null && "userMessage".equals(CodexStream.string(event.details(), "type"))) continue;
+            events.accept(event);
+            if (event.kind() == ChatEvent.Kind.ERROR) throw new IllegalStateException(event.text());
+        }
+    }
+
     private static JsonObject findTurn(JsonObject thread, String turnId) {
         if (thread == null || !thread.has("turns") || !thread.get("turns").isJsonArray()) return null;
         for (JsonElement element : thread.getAsJsonArray("turns")) {

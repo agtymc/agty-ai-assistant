@@ -12,6 +12,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 /** Read-only app-server requests use the same executable/environment as chat. */
 public final class CodexSessionClient implements AutoCloseable {
+    private final Path directory;
     private final Process process;
     private final OwnedProcessTermination termination;
     private final java.util.function.BooleanSupplier cancelled;
@@ -75,6 +76,7 @@ public final class CodexSessionClient implements AutoCloseable {
     }
     CodexSessionClient(List<String> command, Path directory, java.util.function.BooleanSupplier cancelled, boolean experimental) throws Exception {
         this.cancelled = cancelled;
+        this.directory = directory.toRealPath();
         process = new ProcessBuilder(command)
                 .directory(directory.toFile()).start();
         termination = new OwnedProcessTermination(process);
@@ -236,7 +238,16 @@ public final class CodexSessionClient implements AutoCloseable {
         JsonObject params = new JsonObject(); params.addProperty("threadId", id);
         params.addProperty("sortDirection", "desc"); params.addProperty("limit", 100);
         if (!cursor.isBlank()) params.addProperty("cursor", cursor);
-        JsonObject result = call("thread/items/list", params);
+        final JsonObject result;
+        try { result = call("thread/items/list", params); }
+        catch (IOException error) {
+            String message = Objects.toString(error.getMessage(), "").toLowerCase(Locale.ROOT);
+            boolean unsupported = message.contains("method not found") || message.contains("unknown method")
+                    || message.contains("thread/items/list") && (message.contains("not supported") || message.contains("not implemented"));
+            if (!unsupported) throw error;
+            // Legacy threads/servers can expose turns through thread/read without supporting item pagination.
+            return new HistoryPage(decode(readThread(id, directory, true)).messages, "");
+        }
         String next = string(result, "nextCursor");
         if (!next.isBlank() && next.equals(cursor)) throw new IOException("Codex повторил курсор истории.");
         var entries = result.getAsJsonArray("data");
@@ -259,6 +270,12 @@ public final class CodexSessionClient implements AutoCloseable {
     }
     public static ChatSessions.Session summary(JsonObject thread) {
         var session = new ChatSessions.Session();
+        for (String key : java.util.List.of("updatedAt", "createdAt")) {
+            try {
+                long seconds = thread.has(key) ? thread.get(key).getAsLong() : 0;
+                if (seconds > 0) session.updatedAtMillis = Math.max(session.updatedAtMillis, Math.multiplyExact(seconds, 1000));
+            } catch (RuntimeException ignored) { /* Unknown or invalid dates remain undated. */ }
+        }
         session.workingDirectory = string(thread, "cwd"); session.parentThreadId = string(thread, "parentThreadId");
         session.selectedModel = string(thread, "model"); session.effectiveModel = session.selectedModel; session.reasoningEffort = string(thread, "reasoningEffort");
         session.codexId = string(thread, "id"); session.title = string(thread, "name");

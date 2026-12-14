@@ -25,11 +25,8 @@ final class BrowserTranscript implements TranscriptBrowser {
     private volatile boolean ready, disposed;
     static TranscriptBrowser createIfAvailable(Consumer<String> activate, Runnable failure) {
         if (ApplicationManager.getApplication().isHeadlessEnvironment()
-                || unhealthy(JBCefHealthMonitor.getInstance().getStatus()) || !JBCefApp.isSupported()) return null;
+                || JcefHealth.unhealthy() || !JBCefApp.isSupported()) return null;
         return new BrowserTranscript(activate, false, failure);
-    }
-    private static boolean unhealthy(JBCefHealthMonitor.Status status) {
-        return status != JBCefHealthMonitor.Status.UNKNOWN && status != JBCefHealthMonitor.Status.OK;
     }
     BrowserTranscript(Consumer<String> activate) { this(activate, false); }
     BrowserTranscript(Consumer<String> activate, boolean offscreen) { this(activate, offscreen, () -> {}); }
@@ -49,7 +46,7 @@ final class BrowserTranscript implements TranscriptBrowser {
         startup = new Timer(15000, e -> unavailable.run());
         startup.setRepeats(false);
         try {
-            health.subscribe(JBCefHealthMonitor.JBCefHealthCheckTopic.TOPIC, state -> { if (unhealthy(state)) unavailable.run(); });
+            JcefHealth.subscribe(health, unavailable);
             browser.getJBCefClient().addRequestHandler(new RenderProcessFailureHandler(unavailable), browser.getCefBrowser());
             startup.start();
             actions.addHandler(value -> {
@@ -83,6 +80,8 @@ final class BrowserTranscript implements TranscriptBrowser {
                         try {
                             browser.getCefBrowser().executeJavaScript("document.addEventListener('click',e=>{const a=e.target.closest('a');if(a){e.preventDefault();const href=a.getAttribute('href');"
                                     + actions.inject("href") + "}});", b.getURL(), 0);
+                            browser.getCefBrowser().executeJavaScript(TranscriptClipboard.browserScript(), b.getURL(), 0);
+                            browser.getCefBrowser().executeJavaScript(wheelScript(wheelSpeed), b.getURL(), 0);
                             flush();
                         } catch (RuntimeException | LinkageError e) { unavailable.run(); }
                     }, ModalityState.any());
@@ -90,6 +89,16 @@ final class BrowserTranscript implements TranscriptBrowser {
             }, browser.getCefBrowser());
             browser.loadHTML("<!doctype html><html><head><meta charset='UTF-8'><meta http-equiv='Content-Security-Policy' content=\"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; connect-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'\"><style id='chat-style'></style></head><body><main id='chat'></main></body></html>");
         } catch (RuntimeException | LinkageError e) { dispose(); throw e; }
+    }
+    private int wheelSpeed = 50;
+    @Override public void wheelSpeed(int percent) {
+        int value = Math.max(10, Math.min(300, percent));
+        if (wheelSpeed == value) return;
+        wheelSpeed = value;
+        if (ready && !disposed) {
+            try { browser.getCefBrowser().executeJavaScript("window.agtyWheelSpeed=" + value + ";", browser.getCefBrowser().getURL(), 0); }
+            catch (RuntimeException | LinkageError e) { unavailable.run(); }
+        }
     }
     public JComponent component() { return browser.getComponent(); }
     public void update(String html, boolean autoScroll) { update(html, autoScroll, java.util.Map.of()); }
@@ -107,6 +116,13 @@ final class BrowserTranscript implements TranscriptBrowser {
                         browser.getCefBrowser().getURL(), 0);
             } catch (RuntimeException | LinkageError e) { unavailable.run(); }
         }
+    }
+    static String wheelScript(int percent) {
+        return "window.agtyWheelSpeed=" + Math.max(10, Math.min(300, percent)) + ";"
+                + "document.addEventListener('wheel',e=>{if(e.ctrlKey||e.metaKey||e.shiftKey||!e.deltaY||Math.abs(e.deltaX)>Math.abs(e.deltaY)||window.agtyWheelSpeed===100)return;"
+                + "const line=parseFloat(getComputedStyle(document.body).lineHeight)||20;"
+                + "const pixels=e.deltaY*(e.deltaMode===1?line:e.deltaMode===2?innerHeight:1);"
+                + "document.scrollingElement.scrollTop+=pixels*window.agtyWheelSpeed/100;e.preventDefault();},{passive:false});";
     }
     private void onEdt(Runnable action) {
         onEdt(action, ModalityState.nonModal());

@@ -3,14 +3,23 @@ package org.agty.aiassistant.help;
 import com.intellij.openapi.project.ProjectManager;
 import com.intellij.testFramework.TestApplicationManager;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.BeforeAll;
 import javax.swing.*;
 import java.awt.*;
 import java.util.concurrent.atomic.AtomicReference;
 import static org.junit.jupiter.api.Assertions.*;
 
 class CommandHelpTest {
-    @Test void aliasNavigationAndWorkflowRemainAvailableOffline() throws Exception {
+    @BeforeAll static void initializeApplication() throws Exception {
         TestApplicationManager.getInstance();
+        SwingUtilities.invokeAndWait(() -> {
+            // JBR's global UNIXToolkit watcher belongs to AWT, not an individual editor lifecycle.
+            Toolkit.getDefaultToolkit().getDesktopProperty("awt.font.desktophints");
+            new JLabel("AWT initialization").getPreferredSize();
+        });
+        com.intellij.testFramework.PlatformTestUtil.waitForAllBackgroundActivityToCalmDown();
+    }
+    @Test void aliasNavigationAndWorkflowRemainAvailableOffline() throws Exception {
         SwingUtilities.invokeAndWait(() -> {
             var project = ProjectManager.getInstance().getDefaultProject();
             var editor = new CommandHelpEditor(project, new CommandHelpService.HelpFile());

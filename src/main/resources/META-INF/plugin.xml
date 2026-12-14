@@ -1,11 +1,11 @@
 <idea-plugin>
     <id>org.agty.aiassistant</id>
     <name>AGTY AI Assistant</name>
-    <version>0.15.19</version>
-    <idea-version since-build="251" until-build="253.*"/>
+    <version>0.17.7</version>
+    <idea-version since-build="242" until-build="253.*"/>
     <vendor>AGTY</vendor>
     <description><![CDATA[
-        Chat with multiple AI providers from IntelliJ IDEA and Android Studio. Codex CLI is the first supported provider.
+        Chat with multiple AI providers from IntelliJ IDEA, Android Studio, GoLand, PyCharm and PhpStorm. Codex CLI is the first supported provider.
         Configure providers under Settings | Tools | AGTY AI Assistant.
     ]]></description>
     <depends>com.intellij.modules.platform</depends>
@@ -15,6 +15,8 @@
         <applicationConfigurable parentId="tools" id="org.agty.aiassistant.settings"
             displayName="AGTY AI Assistant"
             instance="org.agty.aiassistant.settings.CodexConfigurable"/>
+        <applicationConfigurable parentId="org.agty.aiassistant.settings" id="org.agty.aiassistant.speech"
+            displayName="Голосовой ввод" instance="org.agty.aiassistant.settings.SpeechConfigurable"/>
         <applicationConfigurable parentId="org.agty.aiassistant.settings" id="org.agty.aiassistant.appearance"
             displayName="Оформление чата" instance="org.agty.aiassistant.settings.ChatAppearanceConfigurable"/>
         <toolWindow id="AGTY AI Assistant" anchor="right" icon="/icons/agty.svg"

@@ -4,7 +4,7 @@ plugins {
 }
 
 group = "org.agty"
-version = "0.15.19"
+version = "0.17.7"
 
 repositories {
     mavenCentral()
@@ -21,7 +21,8 @@ dependencies {
             else -> intellijIdea("2025.3")
         }
         javaCompiler()
-        testFramework(org.jetbrains.intellij.platform.gradle.TestFrameworkType.Bundled)
+        // GoLand/PyCharm installations may omit the bundled testFramework.jar.
+        testFramework(org.jetbrains.intellij.platform.gradle.TestFrameworkType.Platform)
     }
     implementation("com.google.code.gson:gson:2.11.0")
     implementation("org.commonmark:commonmark:0.24.0")
@@ -45,6 +46,8 @@ tasks.test {
     systemProperty("fixture.classes", sourceSets["test"].output.classesDirs.asPath)
     systemProperty("jcef.smoke", providers.gradleProperty("jcefSmoke").getOrElse("false"))
     systemProperty("real.codex.smoke", providers.gradleProperty("realCodexSmoke").getOrElse("false"))
+    systemProperty("real.whisper.python", providers.gradleProperty("whisperPython").getOrElse(""))
+    systemProperty("real.whisper.model", providers.gradleProperty("whisperModel").getOrElse("small"))
     if (providers.gradleProperty("jcefSmoke").getOrElse("false").toBoolean()) {
         // Chromium's external extension provider otherwise creates jbr/lib/extensions in the
         // immutable Gradle SDK transform, breaking the next fresh daemon / IDE project import.
@@ -57,9 +60,11 @@ intellijPlatform {
         ides {
             current()
             providers.gradleProperty("verifyIdePath").orNull?.let { local(file(it)) }
+            providers.gradleProperty("verifyIdePaths").orNull?.split(';')
+                ?.map(String::trim)?.filter(String::isNotEmpty)?.distinct()?.forEach { local(file(it)) }
         }
     }
     pluginConfiguration {
-        ideaVersion { sinceBuild = "251"; untilBuild = "253.*" }
+        ideaVersion { sinceBuild = "242"; untilBuild = "253.*" }
     }
 }

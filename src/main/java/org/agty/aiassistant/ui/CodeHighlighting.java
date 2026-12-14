@@ -12,6 +12,7 @@ final class CodeHighlighting {
             Map.entry("java", "java"), Map.entry("kotlin", "kt"), Map.entry("kt", "kt"),
             Map.entry("javascript", "js"), Map.entry("typescript", "ts"), Map.entry("python", "py"),
             Map.entry("bash", "sh"), Map.entry("shell", "sh"), Map.entry("json", "json"),
+            Map.entry("go", "go"), Map.entry("golang", "go"), Map.entry("php", "php"), Map.entry("py", "py"),
             Map.entry("xml", "xml"), Map.entry("html", "html"), Map.entry("sql", "sql"));
     static String html(Project project, String language, String code) {
         if (code.length() > 30_000) return MarkdownRenderer.escape(code);

@@ -8,7 +8,8 @@ import java.util.regex.Pattern;
 
 public record SourceLink(Path path, int line, int column, String symbol) {
     private static final Pattern POSITION = Pattern.compile("^(.*?)(?::(\\d+)(?::(\\d+))?|#L(\\d+)(?:C(\\d+))?(?:-L?\\d+)?)$");
-    public static SourceLink parse(Path root, String target) {
+    public static SourceLink parse(Path root, String target) { return parse(root, target, false); }
+    public static SourceLink parse(Path root, String target, boolean unrestricted) {
         if (target.matches("(?i)^(https?|javascript|data|command|vscode|mailto):.*"))
             throw new IllegalArgumentException("Эта ссылка не указывает на файл проекта.");
         String value = target;
@@ -32,7 +33,7 @@ public record SourceLink(Path path, int line, int column, String symbol) {
         }
         Path base = root.toAbsolutePath().normalize();
         Path path = base.resolve(value).normalize();
-        if (!path.startsWith(base)) throw new IllegalArgumentException("Ссылка ведёт за пределы проекта.");
+        if (!unrestricted && !path.startsWith(base)) throw new IllegalArgumentException("Ссылка ведёт за пределы проекта.");
         return new SourceLink(path, line, column, symbol);
     }
 }

@@ -32,6 +32,7 @@ public final class RpcFixture {
         System.setOut(new java.io.PrintStream(System.out, true, StandardCharsets.UTF_8));
         System.setErr(new java.io.PrintStream(System.err, true, StandardCharsets.UTF_8));
         String mode = args[0]; fixtureMode = mode;
+        boolean experimentalClient = false;
         try (var input = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8))) {
             String line;
             while ((line = input.readLine()) != null) {
@@ -39,12 +40,14 @@ public final class RpcFixture {
                 if (!match.find()) continue;
                 String id = match.group(1);
                 if (line.contains("\"initialize\"")) {
+                    experimentalClient = line.contains("\"experimentalApi\":true");
                     String result = mode.equals("model") ? "{\"userAgent\":\"agty_codex/1.4.0-rc.1 (fixture)\"}" : "{}";
                     emit("{\"id\":" + id + ",\"result\":" + result + "}");
                 }
                 else if (mode.equals("user-input") && id.equals("901")) {
                     if (!line.contains("\"q1\":{\"answers\":[\"B\"]}") || !line.contains("\"q2\":{\"answers\":[\"C\"]}")) System.exit(30);
                     event("serverRequest/resolved", "\"requestId\":901");
+                    event("item/completed", "\"turnId\":\"turn-1\",\"item\":{\"id\":\"answer\",\"type\":\"agentMessage\",\"text\":\"Answers received\"}");
                     event("turn/completed", "\"turn\":{\"id\":\"turn-1\",\"status\":\"completed\"}");
                 }
                 else if (line.contains("\"review/start\"")) {
@@ -62,6 +65,12 @@ public final class RpcFixture {
                     emit("{\"id\":" + id + ",\"result\":{\"data\":[{\"id\":\"observed-turn\",\"status\":\"completed\",\"items\":[{\"id\":\"observed-item\",\"type\":\"agentMessage\",\"text\":\"Observed without turn/start\"}]}]}}");
                 }
                 else if (line.contains("\"thread/items/list\"")) {
+                    if (mode.startsWith("history-legacy")) {
+                        emit("{\"id\":" + id + ",\"error\":{\"code\":-32601,\"message\":\"thread/items/list is not supported yet\"}}"); continue;
+                    }
+                    if (mode.equals("history-denied")) {
+                        emit("{\"id\":" + id + ",\"error\":{\"code\":-32000,\"message\":\"permission denied\"}}"); continue;
+                    }
                     boolean second = line.contains("\"cursor\":\"older\"");
                     emit("{\"id\":" + id + ",\"result\":{\"data\":[{\"turnId\":\"" + (second ? "old" : "new")
                             + "\",\"item\":{\"id\":\"same\",\"type\":\"agentMessage\",\"text\":\"" + (second ? "Earlier" : "Latest") + "\"}}],\"nextCursor\":"
@@ -112,7 +121,7 @@ public final class RpcFixture {
                     event("serverRequest/resolved", "\"requestId\":900");
                     if (mode.equals("write-e2e")) {
                         java.nio.file.Files.writeString(Path.of("task.txt"), "agent result\n");
-                        event("item/completed", "\"turnId\":\"turn-1\",\"item\":{\"id\":\"change\",\"type\":\"fileChange\",\"status\":\"completed\",\"changes\":[{\"path\":\"task.txt\",\"kind\":{\"type\":\"update\"},\"diff\":\"@@ -1 +1 @@\\n-user draft\\n+agent result\\n\"}]}");
+                        event("item/completed", "\"turnId\":\"turn-1\",\"item\":{\"id\":\"change-1\",\"type\":\"fileChange\",\"status\":\"completed\",\"changes\":[{\"path\":\"task.txt\",\"kind\":{\"type\":\"update\"},\"diff\":\"@@ -1 +1 @@\\n-user draft\\n+agent result\\n\"}]}");
                     }
                     event("item/completed", "\"turnId\":\"turn-1\",\"item\":{\"id\":\"answer\",\"type\":\"agentMessage\",\"text\":\"Approved\"}");
                     event("turn/completed", "\"turn\":{\"id\":\"turn-1\",\"status\":\"completed\"}");
@@ -157,9 +166,17 @@ public final class RpcFixture {
                     String cwd = Path.of(".").toRealPath().toString().replace("\\", "\\\\");
                     var requested = Pattern.compile("\"threadId\":\"([^\"]+)\"").matcher(line);
                     String requestedThread = requested.find() ? requested.group(1) : THREAD;
+                    if (mode.equals("answer-read") && line.contains("\"includeTurns\":true")) {
+                        emit("{\"id\":" + id + ",\"result\":{\"thread\":{\"id\":\"" + requestedThread + "\",\"cwd\":\"" + cwd + "\",\"turns\":[{\"id\":\"turn-1\",\"status\":\"completed\",\"items\":[{\"id\":\"recovered\",\"type\":\"agentMessage\",\"text\":\"Recovered answer\"}]}]}}}"); continue;
+                    }
+                    if (mode.startsWith("history-legacy") && line.contains("\"includeTurns\":true")) {
+                        if (mode.equals("history-legacy-outside")) cwd += "/outside-project";
+                        emit("{\"id\":" + id + ",\"result\":{\"thread\":{\"id\":\"" + requestedThread + "\",\"cwd\":\"" + cwd + "\",\"turns\":[{\"id\":\"legacy-turn\",\"items\":[{\"type\":\"userMessage\",\"id\":\"legacy-user\",\"content\":[{\"type\":\"text\",\"text\":\"Legacy question\"}]},{\"type\":\"agentMessage\",\"id\":\"legacy-answer\",\"text\":\"Legacy answer\"}]}]}}}"); continue;
+                    }
                     emit("{\"id\":" + id + ",\"result\":{\"thread\":{\"id\":\"" + requestedThread + "\",\"cwd\":\"" + cwd + "\",\"turns\":[]}}}");
                 } else if (line.contains("\"thread/start\"") || line.contains("\"thread/resume\"") || line.contains("\"thread/fork\"")) {
                     if (mode.equals("user-input") && !line.contains("\"features.default_mode_request_user_input\":true")) System.exit(31);
+                    if (mode.equals("user-input") && !line.contains("\"suppress_unstable_features_warning\":true")) System.exit(32);
                     if (mode.equals("model") && !line.contains("\"model\":\"engine-b\"")) System.exit(10);
                     if (mode.equals("fork") && (!line.contains("\"thread/fork\"") || !line.contains("\"model\":\"engine-b\""))) System.exit(13);
                     if (mode.equals("observe")) {
@@ -170,6 +187,10 @@ public final class RpcFixture {
                     if (!line.contains("\"sandbox\":\"" + expected + "\"") || !line.contains("\"approvalPolicy\":\"" + ((mode.equals("interactive") || mode.equals("write-e2e")) ? "on-request" : "never") + "\"")) System.exit(8);
                     if (mode.equals("image-swap")) java.nio.file.Files.writeString(Path.of(".aiignore"), "sample.png\n");
                     String responseModel = mode.equals("mismatch") ? "engine-a" : mode.equals("no-model") ? "" : mode.equals("model") || mode.equals("rerouted") || mode.equals("fork") || mode.equals("image-swap") ? "engine-b" : "fixture";
+                    if (mode.equals("retained-plan")) {
+                        String retained = java.nio.file.Files.exists(Path.of(".rpc-plan-retained")) ? "plan" : "default";
+                        emit("{\"id\":" + id + ",\"result\":{\"model\":\"fixture\",\"collaborationMode\":{\"mode\":\"" + retained + "\",\"settings\":{\"model\":\"fixture\"}},\"thread\":{\"id\":\"" + THREAD + "\"}}}"); continue;
+                    }
                     currentThread = mode.equals("fork") ? FORK : THREAD;
                     if (mode.startsWith("multiplex") && line.contains("\"thread/resume\"")) {
                         var requested = Pattern.compile("\"threadId\":\"([^\"]+)\"").matcher(line);
@@ -206,7 +227,28 @@ public final class RpcFixture {
                     String expected = mode.equals("full") ? "dangerFullAccess" : (mode.equals("write") || mode.equals("write-e2e")) ? "workspaceWrite" : "readOnly";
                     if (!line.contains("\"type\":\"" + expected + "\"")
                             || mode.equals("full") == line.contains("\"networkAccess\":false")) System.exit(9);
+                    if (mode.equals("retained-plan")) {
+                        if (line.contains("collaborationMode") && !experimentalClient) System.exit(45);
+                        if (line.contains("\"mode\":\"plan\"")) java.nio.file.Files.writeString(Path.of(".rpc-plan-retained"), "plan");
+                        else if (java.nio.file.Files.exists(Path.of(".rpc-plan-retained"))) {
+                            if (!line.contains("\"mode\":\"default\"") || !line.contains("\"developer_instructions\":null")) System.exit(44);
+                            java.nio.file.Files.deleteIfExists(Path.of(".rpc-plan-retained"));
+                        }
+                    }
+                    if (mode.equals("matrix-plan") && !line.contains("\"mode\":\"plan\"")) System.exit(41);
+                    if (mode.equals("matrix-default") && !line.contains("\"mode\":\"default\"")) System.exit(42);
+                    if (mode.equals("matrix-stable") && line.contains("collaborationMode")) System.exit(43);
                     emit("{\"id\":" + id + ",\"result\":{\"turn\":{\"id\":\"turn-1\"}}}");
+                    if (mode.equals("answer-inline")) {
+                        event("turn/completed", "\"turn\":{\"id\":\"turn-1\",\"status\":\"completed\",\"items\":[{\"id\":\"recovered\",\"type\":\"agentMessage\",\"text\":\"Recovered answer\"}]}"); continue;
+                    }
+                    if (mode.equals("answer-read") || mode.equals("answer-empty")) {
+                        event("turn/completed", "\"turn\":{\"id\":\"turn-1\",\"status\":\"completed\"}"); continue;
+                    }
+                    if (mode.equals("terminal-error") || mode.equals("retry-error")) {
+                        event("error", "\"turnId\":\"turn-1\",\"willRetry\":" + mode.equals("retry-error") + ",\"error\":{\"message\":\"fixture provider error\"}");
+                        if (mode.equals("terminal-error")) { event("turn/completed", "\"turn\":{\"id\":\"turn-1\",\"status\":\"failed\"}"); continue; }
+                    }
                     if (mode.equals("user-input")) {
                         if (!line.contains("IDE interaction capabilities:") || !line.contains("request_user_input_async is not connected")) System.exit(32);
                         emit("{\"id\":901,\"method\":\"item/tool/requestUserInput\",\"params\":{\"threadId\":\"" + currentThread
@@ -215,7 +257,12 @@ public final class RpcFixture {
                                 + "{\"id\":\"q2\",\"header\":\"Screen\",\"question\":\"Screen?\",\"options\":[{\"label\":\"A\"},{\"label\":\"B\"},{\"label\":\"C\"}]}]}}");
                         continue;
                     }
-                    if (mode.equals("interactive") || mode.equals("write-e2e") || mode.equals("reconnect-approval")) {
+                    if (mode.equals("write-e2e")) {
+                        event("item/started", "\"turnId\":\"turn-1\",\"item\":{\"id\":\"change-1\",\"type\":\"fileChange\",\"status\":\"inProgress\",\"changes\":[{\"path\":\"task.txt\",\"kind\":{\"type\":\"update\"},\"diff\":\"@@ -1 +1 @@\\n-user draft\\n+agent result\\n\"}]}");
+                        emit("{\"id\":900,\"method\":\"item/fileChange/requestApproval\",\"params\":{\"threadId\":\"" + currentThread + "\",\"turnId\":\"turn-1\",\"itemId\":\"change-1\",\"startedAtMs\":0}}");
+                        continue;
+                    }
+                    if (mode.equals("interactive") || mode.equals("reconnect-approval")) {
                         emit("{\"id\":900,\"method\":\"item/commandExecution/requestApproval\",\"params\":{\"threadId\":\"" + currentThread
                                 + "\",\"turnId\":\"turn-1\",\"itemId\":\"cmd\",\"command\":\"echo test\",\"startedAtMs\":0}}");
                         continue;

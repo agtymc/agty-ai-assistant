@@ -42,10 +42,13 @@ public final class AiAssistantChatPanel extends JPanel implements Disposable {
     private final java.util.List<ChatProviderRegistry.Choice> providers;
     private final javax.swing.Timer elapsedTimer;
     private final ChatComposerInput input = new ChatComposerInput();
+    private final JToggleButton voiceButton = new ComposerLayout.ToolbarToggle();
+    private VoiceInputController voiceInput;
     private final JButton imageAttachments = new JButton();
     private int pendingImagePastes;
     private final JLabel status = new JLabel("Готово · Codex CLI · только чтение");
     private final JButton queueButton = new JButton();
+    private final GitSnapshotWarning gitSnapshotWarning;
     private final JLabel totalTime = new JLabel("", SwingConstants.RIGHT);
     private final JButton send = new JButton("Отправить");
     private final JButton statusButton = new JButton("/s");
@@ -64,7 +67,8 @@ public final class AiAssistantChatPanel extends JPanel implements Disposable {
             return width;
         }
     };
-    private final JButton sessionMenuButton = new JButton("Чаты ▾");
+    private SessionBrowserDialog sessionsDialog;
+    private final JButton sessionMenuButton = new JButton("Сессии");
     private final com.intellij.openapi.ui.ComboBox<CodexModels.Model> modelPicker = new com.intellij.openapi.ui.ComboBox<>() {
         @Override public int getMinimumPopupWidth() {
             int width = Math.max(getWidth(), JBUI.scale(280));
@@ -92,8 +96,8 @@ public final class AiAssistantChatPanel extends JPanel implements Disposable {
     private java.util.List<CodexModels.Model> models = java.util.List.of();
     private boolean modelsLoading;
     private String modelCatalogBinary = "";
-    private final JButton refresh = new JButton("↻"), openUid = new JButton("UID"), rename = new JButton("Переименовать");
-    private long sessionLoad;
+    private final JButton refresh = new JButton("↻"), openUid = new JButton("UID");
+    private long sessionLoad, sessionInventoryVersion;
     private final Runnable appearanceListener = this::applyAppearance;
     private final Runnable stopScaleUpdates;
     private final JProgressBar progress = new JProgressBar();
@@ -151,6 +155,7 @@ public final class AiAssistantChatPanel extends JPanel implements Disposable {
             }
         });
         this.project = project;
+        gitSnapshotWarning = new GitSnapshotWarning(project.getBasePath() == null ? null : Path.of(project.getBasePath()), project);
         taskRunner = project.getService(org.agty.aiassistant.execution.ChatExecutionService.class).runner();
         this.providers = providers;
         ProjectIdentity identity = ProjectIdentity.getInstance(project);
@@ -165,6 +170,7 @@ public final class AiAssistantChatPanel extends JPanel implements Disposable {
         sessions.providerSelections.put(session.providerId, session.id);
         transcript = new ChatTranscript(project, status::setText, this::workingRoot);
         transcript.setUserImages(() -> session.imageMarkers);
+        transcript.setUnrestrictedLinks(() -> sessions.unrestrictedAccess);
         input.setImageReferences(() -> session.imageMarkers.entrySet().stream()
                 .filter(entry -> session.imagePaths.contains(entry.getValue()))
                 .collect(java.util.stream.Collectors.toMap(java.util.Map.Entry::getKey, java.util.Map.Entry::getValue)));
@@ -184,12 +190,12 @@ public final class AiAssistantChatPanel extends JPanel implements Disposable {
         JLabel titleLabel = new JLabel("AI Chat", IconLoader.getIcon("/icons/agty.svg", AiAssistantChatPanel.class), SwingConstants.LEADING);
         titleLabel.setIconTextGap(JBUI.scale(6));
         sessionMenuButton.setName("session-menu");
-        sessionMenuButton.getAccessibleContext().setAccessibleName("Выбор чата");
+        sessionMenuButton.getAccessibleContext().setAccessibleName("Открыть окно сессий");
         sessionMenuButton.setIcon(titleLabel.getIcon());
         sessionMenuButton.setMinimumSize(new Dimension(0, 28));
         toolbar.add(sessionMenuButton, BorderLayout.CENTER);
         JPanel menus = new JPanel(new FlowLayout(FlowLayout.RIGHT, 2, 0));
-        sessionMenuButton.addActionListener(e -> sessionMenu().show(sessionMenuButton, 0, sessionMenuButton.getHeight()));
+        sessionMenuButton.addActionListener(e -> showSessionBrowser());
         JButton settings = new JButton("⋯"); settings.setToolTipText("Настройки чата");
         settings.addActionListener(e -> {
             JPopupMenu menu = new JPopupMenu();
@@ -220,7 +226,7 @@ public final class AiAssistantChatPanel extends JPanel implements Disposable {
         add(toolbar, BorderLayout.NORTH);
         JPanel chatArea = new JPanel(new BorderLayout());
         chatArea.add(transcript, BorderLayout.CENTER);
-        JPanel chatStatus = new JPanel(new BorderLayout(0, 2));
+        JPanel chatStatus = new JPanel(new BorderLayout(0, JBUI.scale(7)));
         chatStatus.setName("chat-status-bar");
         progress.setIndeterminate(true); progress.setVisible(false); progress.setPreferredSize(new Dimension(0, 2));
         chatStatus.add(progress, BorderLayout.NORTH);
@@ -231,7 +237,7 @@ public final class AiAssistantChatPanel extends JPanel implements Disposable {
         queueButton.setName("message-queue");
         queueButton.setBorderPainted(false); queueButton.setContentAreaFilled(false);
         queueButton.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
-        queueButton.setToolTipText("Посмотреть и удалить сообщения; автозапуск приостановлен, пока открыт список");
+        queueButton.setToolTipText("Просмотр, правка и порядок задач; пауза управляется в окне очереди");
         queueButton.addActionListener(e -> showQueue());
         queueButton.setVisible(false);
         chatStatus.add(queueButton, BorderLayout.WEST);
@@ -239,14 +245,16 @@ public final class AiAssistantChatPanel extends JPanel implements Disposable {
         totalTime.setFont(status.getFont());
         totalTime.setBorder(JBUI.Borders.empty(4, 0, 4, 8));
         totalTime.setToolTipText("Суммарное время задач выбранного чата");
-        chatStatus.add(totalTime, BorderLayout.EAST);
+        var statusRight = new JPanel(new FlowLayout(FlowLayout.RIGHT, JBUI.scale(5), 0));
+        statusRight.setOpaque(false); statusRight.add(gitSnapshotWarning); statusRight.add(totalTime);
+        chatStatus.add(statusRight, BorderLayout.EAST);
         chatArea.add(chatStatus, BorderLayout.SOUTH);
         add(chatArea, BorderLayout.CENTER);
         JPanel bottom = new JPanel(new BorderLayout(0, 4));
         bottom.setName("chat-composer");
         input.getAccessibleContext().setAccessibleName("Запрос к выбранной LLM");
         input.getEmptyText().setText("Запрос…");
-        input.setToolTipText("Enter — отправить · Shift+Enter — новая строка");
+        input.setToolTipText(null);
         var inputScroll = new JBScrollPane(input);
         inputScroll.setBorder(JBUI.Borders.empty());
         JLabel resizeHandle = new JLabel("⋯", SwingConstants.CENTER);
@@ -278,13 +286,42 @@ public final class AiAssistantChatPanel extends JPanel implements Disposable {
         sessionLabel.setFont(sessionLabel.getFont().deriveFont(11f));
         sessionLabel.setMinimumSize(new Dimension(0, 16));
         JPanel context = new JPanel(new BorderLayout(4, 0));
+        JToggleButton editorHelp = new ComposerLayout.ToolbarToggle();
+        editorHelp.setName("composer-help");
+        iconButton(editorHelp, AllIcons.General.ContextHelp, "Подсказки редактора");
+        var editorHelpMenu = ComposerHelp.menu();
+        editorHelp.addActionListener(event -> showComposerMenu(editorHelp, editorHelpMenu));
         iconButton(access, AllIcons.Actions.Edit, "Редактирование");
         iconButton(unrestricted, AllIcons.Ide.Readwrite, "Без ограничений");
+        var snapshots = new ComposerLayout.ToolbarToggle();
+        snapshots.setName("project-snapshots"); snapshots.setSelected(true);
+        iconButton(snapshots, AllIcons.Actions.MenuSaveall, "Сохранять снимки изменяемых файлов проекта");
+        configureSnapshots(snapshots);
         iconButton(contextButton, AllIcons.Actions.Show, "Просмотр контекста");
         iconButton(includeContext, AllIcons.Nodes.Folder, "Контекст");
         iconButton(addContextButton, AllIcons.General.Add, "Добавить источник");
         iconButton(commands, AllIcons.Nodes.Console, "Команды чата");
-        context.add(ComposerLayout.toolbar(access, unrestricted, contextButton, includeContext, addContextButton, commands, imageAttachments, statusButton), BorderLayout.CENTER);
+        voiceButton.setName("voice-input");
+        iconButton(voiceButton, IconLoader.getIcon("/icons/microphone.svg", getClass()), "Голосовой ввод");
+        voiceButton.setToolTipText("Включить микрофон: «Ассистент!» — диктовка, «Команда отправить» — отправка");
+        voiceButton.addActionListener(event -> {
+            if (voiceInput == null) {
+                voiceInput = new VoiceInputController(project, () -> session.id,
+                    () -> new ProjectAccessPolicy(workingRoot()).request(false).requireAllowed(), this::deliverVoice,
+                    this::preserveVoiceDraft, (enabled, text) -> {
+                        voiceButton.setSelected(enabled);
+                        voiceButton.setToolTipText(enabled ? "Микрофон включён. Нажмите, чтобы выключить голосовой ввод." : "Включить голосовой ввод: Ассистент! → диктовка → Команда отправить");
+                        status.setText(text);
+                    });
+                voiceInput.actions(new VoiceInputController.Actions() {
+                    public void insert(String text) { insertVoiceDraft(text); }
+                    public void enqueue(String text) { deliverVoice(text, true); }
+                    public String attachCurrentFile() { return attachVoiceCurrentFile(); }
+                });
+            }
+            if (voiceButton.isSelected()) voiceInput.start(); else voiceInput.stop();
+        });
+        context.add(ComposerLayout.toolbar(editorHelp, access, unrestricted, snapshots, contextButton, includeContext, addContextButton, commands, imageAttachments, voiceButton, statusButton), BorderLayout.CENTER);
         requestModeLabel.setName("request-mode");
         context.add(requestModeLabel, BorderLayout.SOUTH);
         access.setName("access-mode"); access.setSelected(sessions.writeAccess); updateAccessLabel();
@@ -409,23 +446,18 @@ public final class AiAssistantChatPanel extends JPanel implements Disposable {
             public void changedUpdate(javax.swing.event.DocumentEvent e) { saveSession(); }
         });
         refresh.addActionListener(e -> refreshCodexSessions(true));
-        openUid.addActionListener(e -> {
-            String id = Messages.showInputDialog(project, "UID существующей сессии Codex этого проекта:", "Открыть сессию", null);
-            if (id != null && !id.isBlank()) readCodexSession(id.trim());
-        });
-        rename.addActionListener(e -> {
-            String title = Messages.showInputDialog(project, "Название сессии:", "Переименовать", null, session.title, null);
-            if (title != null && !title.isBlank()) { session.title = title.strip(); session.customTitle = true; showUid(); saveSession(); }
-        });
+        openUid.addActionListener(e -> promptSessionUid());
         transcript.onChange(this::saveSession);
         ChatInput.configure(input, this::send);
         input.setTransferHandler(new ImagePasteHandler(input.getTransferHandler(), this::pasteImage, status::setText));
-        input.setToolTipText("Enter — отправить · Shift+Enter — новая строка · Ctrl+V / Cmd+V — вставить текст или изображение");
-        input.getInputMap().put(KeyStroke.getKeyStroke("UP"), "previous-prompt");
-        input.getInputMap().put(KeyStroke.getKeyStroke("DOWN"), "next-prompt");
+        input.setToolTipText(null);
+        installHistoryKeys();
+        input.addCaretListener(event -> {
+            if (!caretAtEnd() && commandSuggestions.isVisible()) hideCommands();
+        });
         input.getInputMap().put(KeyStroke.getKeyStroke("ESCAPE"), "hide-commands");
         input.getActionMap().put("hide-commands", new AbstractAction() {
-            @Override public void actionPerformed(java.awt.event.ActionEvent e) { hideCommands(); updateHistoryNavigation(); }
+            @Override public void actionPerformed(java.awt.event.ActionEvent e) { hideCommands(); }
         });
         input.getInputMap().put(KeyStroke.getKeyStroke("F1"), "command-help");
         input.getActionMap().put("command-help", new AbstractAction() {
@@ -437,7 +469,6 @@ public final class AiAssistantChatPanel extends JPanel implements Disposable {
         input.getActionMap().put("next-prompt", new AbstractAction() {
             @Override public void actionPerformed(java.awt.event.ActionEvent event) { navigateHistory(1); }
         });
-        updateHistoryNavigation();
         updateContextLabel();
         refreshSessions();
         loadSession();
@@ -449,6 +480,53 @@ public final class AiAssistantChatPanel extends JPanel implements Disposable {
             refreshCodexSessions(false);
             if (active == null && !session.remoteId().isEmpty()) readCodexSession(session.remoteId());
         }
+    }
+
+    private void configureSnapshots(JToggleButton button) {
+        if (project.getBasePath() == null) { button.setEnabled(false); return; }
+        configureSnapshots(button, Path.of(project.getBasePath()));
+    }
+    private void configureSnapshots(JToggleButton button, Path root) {
+        button.setEnabled(true);
+        var settings = new org.agty.aiassistant.settings.ProjectTaskSettings(root);
+        var revision = new java.util.concurrent.atomic.AtomicLong(); var lock = new Object();
+        button.setToolTipText("Сохранять снимки изменяемых файлов проекта");
+        ApplicationManager.getApplication().executeOnPooledThread(() -> {
+            try {
+                boolean enabled;
+                synchronized (lock) {
+                    if (!Files.exists(settings.file())) settings.saveSnapshotsEnabled(true);
+                    enabled = settings.snapshotsEnabled();
+                }
+                ApplicationManager.getApplication().invokeLater(() -> { if (!disposed && revision.get() == 0) { button.setSelected(enabled); gitSnapshotWarning.snapshotsEnabled(enabled); } });
+            } catch (Exception error) { ApplicationManager.getApplication().invokeLater(() -> { if (!disposed) status.setText(error.getMessage()); }); }
+        });
+        button.addActionListener(event -> {
+            boolean enabled = button.isSelected();
+            if (!enabled && Messages.showYesNoDialog(project,
+                    "При отключённых снимках плагин не сохраняет исходные версии файлов для автоматического отката. "
+                            + "Используйте систему контроля версий. Возможность отмены через LLM зависит от её инструментов и не гарантируется.\n\n"
+                            + "Отключить снимки для всех сессий этого проекта?",
+                    "Отключение снимков", "Отключить", "Отмена", Messages.getWarningIcon()) != Messages.YES) {
+                button.setSelected(true); return;
+            }
+            long version = revision.incrementAndGet();
+            settings.beginUpdate(enabled);
+            gitSnapshotWarning.snapshotsEnabled(enabled);
+            ApplicationManager.getApplication().executeOnPooledThread(() -> {
+                try {
+                    synchronized (lock) {
+                        if (revision.get() != version) return;
+                        try { settings.saveSnapshotsEnabled(enabled); }
+                        finally { if (revision.get() == version) settings.finishUpdate(); }
+                    }
+                } catch (Exception error) {
+                    ApplicationManager.getApplication().invokeLater(() -> {
+                        if (!disposed && revision.get() == version) { button.setSelected(!enabled); gitSnapshotWarning.snapshotsEnabled(!enabled); status.setText("Не удалось сохранить настройку снимков: " + error.getMessage()); }
+                    });
+                }
+            });
+        });
     }
 
     private void updateAccessLabel() {
@@ -487,21 +565,32 @@ public final class AiAssistantChatPanel extends JPanel implements Disposable {
     }
     private void editedInput() {
         if (!navigatingHistory) historyPosition = -1;
-        updateHistoryNavigation();
         saveSession(); updateContextLabel(); suggestCommands();
     }
-    private void updateHistoryNavigation() {
+    private void installHistoryKeys() {
         var up = KeyStroke.getKeyStroke("UP");
         var down = KeyStroke.getKeyStroke("DOWN");
-        if (commandSuggestions.isVisible() || input.getText().isEmpty() || historyPosition >= 0) {
-            input.getInputMap().put(up, "previous-prompt");
-            input.getInputMap().put(down, "next-prompt");
-        } else {
-            input.getInputMap().remove(up);
-            input.getInputMap().remove(down);
-        }
+        var keys = new InputMap() {
+            @Override public Object get(KeyStroke key) {
+                if ((up.equals(key) || down.equals(key)) && caretAtEnd()
+                        && (commandSuggestions.isVisible() || canNavigatePromptHistory()))
+                    return up.equals(key) ? "previous-prompt" : "next-prompt";
+                return super.get(key);
+            }
+        };
+        keys.setParent(input.getInputMap());
+        input.setInputMap(JComponent.WHEN_FOCUSED, keys);
+    }
+    private boolean caretAtEnd() {
+        var caret = input.getCaret();
+        return caret.getDot() == input.getDocument().getLength() && caret.getDot() == caret.getMark();
+    }
+    private boolean canNavigatePromptHistory() {
+        return input.getDocument().getLength() == 0 || historyPosition >= 0 && historyPosition < session.promptHistory.size()
+                && input.getText().equals(session.promptHistory.get(historyPosition));
     }
     private void navigateHistory(int direction) {
+        if (!caretAtEnd()) return;
         if (commandSuggestions.isVisible()) {
             int count = commandSuggestions.getComponentCount();
             if (count > 0) {
@@ -513,6 +602,7 @@ public final class AiAssistantChatPanel extends JPanel implements Disposable {
             }
             return;
         }
+        if (!canNavigatePromptHistory()) return;
         var prompts = session.promptHistory;
         if (prompts.isEmpty()) return;
         if (historyPosition < 0) {
@@ -528,7 +618,6 @@ public final class AiAssistantChatPanel extends JPanel implements Disposable {
             input.setCaretPosition(input.getDocument().getLength());
         } finally { navigatingHistory = false; }
         if (next == prompts.size()) historyPosition = -1;
-        updateHistoryNavigation();
     }
     private void rememberPrompt(String value) {
         if (value.isBlank()) return;
@@ -536,7 +625,6 @@ public final class AiAssistantChatPanel extends JPanel implements Disposable {
         if (prompts.isEmpty() || !prompts.getLast().equals(value)) prompts.add(value);
         if (prompts.size() > 100) prompts.removeFirst();
         historyPosition = -1;
-        updateHistoryNavigation();
     }
     void resizeInputRows(int rows) {
         int normalized = Math.clamp(rows, 2, 12);
@@ -557,7 +645,24 @@ public final class AiAssistantChatPanel extends JPanel implements Disposable {
     }
     private JPopupMenu commandMenu(String prefix) {
         JPopupMenu menu = new JPopupMenu();
-        for (var command : SlashCommands.available(session.providerId)) {
+        var alphabetical = SlashCommands.available(session.providerId).stream()
+                .sorted(java.util.Comparator.comparing(SlashCommands.Command::name, String.CASE_INSENSITIVE_ORDER)).toList();
+        var favorites = prefix.isBlank() ? java.util.List.of("/status", "/model", "/queue", "/help", "/new") : java.util.List.<String>of();
+        var popular = favorites.stream().flatMap(name -> alphabetical.stream().filter(command -> command.name().equals(name))).toList();
+        var ordered = new java.util.ArrayList<>(popular);
+        alphabetical.stream().filter(command -> !popular.contains(command)).forEach(ordered::add);
+        for (var command : ordered) {
+            if (!popular.isEmpty() && popular.size() < ordered.size() && command == ordered.get(popular.size())) {
+                var separator = new JSeparator() {
+                    @Override protected void paintComponent(Graphics graphics) {
+                        graphics.setColor(com.intellij.ui.JBColor.namedColor("Separator.separatorColor", com.intellij.ui.JBColor.border()));
+                        int inset = JBUI.scale(6);
+                        graphics.fillRect(inset, getHeight() / 2, Math.max(0, getWidth() - 2 * inset), JBUI.scale(1));
+                    }
+                };
+                separator.setPreferredSize(JBUI.size(1, 9));
+                menu.add(separator);
+            }
             String query = prefix.startsWith("/") ? prefix.substring(1) : prefix;
             if (!(command.name() + " " + command.description() + " " + command.category()).toLowerCase(java.util.Locale.ROOT)
                     .contains(query.toLowerCase(java.util.Locale.ROOT))) continue;
@@ -569,7 +674,7 @@ public final class AiAssistantChatPanel extends JPanel implements Disposable {
             item.addActionListener(e -> {
                 hideCommands();
                 input.setText(command.name() + (command.syntax().equals(command.name()) ? "" : " "));
-                input.requestFocusInWindow(); updateHistoryNavigation();
+                input.requestFocusInWindow();
             });
             var documentation = new JPopupMenu(); var description = new JMenuItem("Описание и примеры");
             description.addActionListener(e -> showCommandHelp(command.name())); documentation.add(description);
@@ -588,20 +693,19 @@ public final class AiAssistantChatPanel extends JPanel implements Disposable {
         });
     }
     private void hideCommands() {
-        commandSuggestions.setVisible(false); commandIndex = -1; updateHistoryNavigation();
+        commandSuggestions.setVisible(false); commandIndex = -1;
     }
     private void suggestCommands() {
         SwingUtilities.invokeLater(() -> {
             if (disposed) return;
             String prefix = input.getText();
-            if (!input.isShowing() || !prefix.matches("/[^\\s]*")) { hideCommands(); return; }
+            if (historyPosition >= 0 || !caretAtEnd() || !input.isShowing() || !prefix.matches("/[^\\s]*")) { hideCommands(); return; }
             commandIndex = -1; commandSuggestions.removeAll();
             var menu = commandMenu(prefix);
             while (menu.getComponentCount() > 0) commandSuggestions.add(menu.getComponent(0));
             if (commandSuggestions.getComponentCount() > 0) {
                 commandSuggestions.setFocusable(false);
                 commandSuggestions.show(input, 0, -commandSuggestions.getPreferredSize().height);
-                updateHistoryNavigation();
             } else hideCommands();
         });
     }
@@ -625,8 +729,8 @@ public final class AiAssistantChatPanel extends JPanel implements Disposable {
             case "/interrupt" -> cancel();
             case "/resume" -> {
                 if (command.argument().isBlank()) {
-                    if (sessionMenuButton.isShowing()) sessionMenu().show(sessionMenuButton, 0, sessionMenuButton.getHeight());
-                    else transcript.message("Сессии", "Используйте `/resume UUID` или меню «Чаты».");
+                    if (sessionMenuButton.isShowing()) showSessionBrowser();
+                    else transcript.message("Сессии", "Используйте `/resume UUID` или окно «Сессии».");
                 }
                 else readCodexSession(command.argument());
             }
@@ -756,7 +860,7 @@ public final class AiAssistantChatPanel extends JPanel implements Disposable {
         String title = session.title.length() > 44 ? session.title.substring(0, 44) + "…" : session.title;
         sessionLabel.setText(title + " · " + uid.substring(0, Math.min(8, uid.length())));
         sessionLabel.setToolTipText("Чат: " + session.title + " · " + session.providerId + " · " + uid);
-        sessionMenuButton.setText(title + " ▾"); sessionMenuButton.setToolTipText(sessionLabel.getToolTipText());
+        sessionMenuButton.setText("Сессии · " + title); sessionMenuButton.setToolTipText(sessionLabel.getToolTipText());
         String mode = (session.planMode ? "Plan" : "") + (session.serviceTier.isBlank() ? "" : (session.planMode ? " · " : "") + session.serviceTier);
         requestModeLabel.setText(mode); requestModeLabel.setVisible(!mode.isEmpty());
         requestModeLabel.setToolTipText("Режим следующего запроса; Plan не изменяет права доступа");
@@ -770,6 +874,7 @@ public final class AiAssistantChatPanel extends JPanel implements Disposable {
         revalidate(); repaint();
     }
     private void refreshCodexSessions(boolean showCount) {
+        long inventoryVersion = sessionInventoryVersion;
         if (!session.providerId.equals("codex") || project.getBasePath() == null || disposed) return;
         refresh.setEnabled(false);
         if (showCount) status.setText("Загружаю сессии Codex…");
@@ -780,17 +885,21 @@ public final class AiAssistantChatPanel extends JPanel implements Disposable {
                 var available = project.getService(org.agty.aiassistant.execution.ChatExecutionService.class).connections().sessions(binary, root);
                 ApplicationManager.getApplication().invokeLater(() -> {
                     if (disposed || project.isDisposed()) return;
+                    if (inventoryVersion != sessionInventoryVersion) { refresh.setEnabled(active == null); return; }
                     for (var found : available) {
-                        boolean exists = sessions.sessions.stream().anyMatch(s -> s.providerId.equals("codex") && s.remoteId().equals(found.codexId));
-                        if (!exists) sessions.sessions.add(found);
+                        if (sessions.deletedThreads.contains("codex\n" + found.codexId)) continue;
+                        var known = sessions.sessions.stream().filter(s -> s.providerId.equals("codex") && s.remoteId().equals(found.codexId)).findFirst().orElse(null);
+                        if (known == null) sessions.sessions.add(found);
+                        else known.updatedAtMillis = Math.max(known.updatedAtMillis, found.updatedAtMillis);
                     }
                     refreshSessions(); refresh.setEnabled(active == null);
+                    if (sessionsDialog != null) sessionsDialog.refreshSessions();
                     if (showCount && active == null && !readingSession) status.setText("Сессий Codex: " + available.size());
-                });
+                }, com.intellij.openapi.application.ModalityState.any());
             } catch (Exception e) {
                 ApplicationManager.getApplication().invokeLater(() -> {
                     if (!disposed) { refresh.setEnabled(active == null); status.setText("Сессии: " + e.getMessage()); }
-                });
+                }, com.intellij.openapi.application.ModalityState.any());
             }
         });
     }
@@ -816,9 +925,11 @@ public final class AiAssistantChatPanel extends JPanel implements Disposable {
                     if (selected == null) { selected = found; sessions.sessions.add(selected); }
                     else if (!found.messages.isEmpty() && (taskRunner.task(selected.id) == null || !taskRunner.task(selected.id).active()))
                         selected.replaceNativeMessages(found.messages);
+                    selected.touch(); selected.updatedAtMillis = Math.max(selected.updatedAtMillis, found.updatedAtMillis);
                     selected.contextDelivery.clear();
                     selected.historyCursor = found.historyCursor;
                     active = null; elapsedTimer.stop();
+                    if (voiceInput != null) voiceInput.stop();
                     session = selected; session.closed = false; sessions.selected = session.id;
                     historyPosition = -1; historyDraft = "";
                     sessions.providerSelections.put(session.providerId, session.id);
@@ -868,8 +979,9 @@ public final class AiAssistantChatPanel extends JPanel implements Disposable {
         sessions.sessions.stream().filter(candidate -> candidate.id.equals(id)).findFirst().ifPresent(this::selectSession);
     }
     private void selectSession(ChatSessions.Session selected) {
+        if (voiceInput != null) voiceInput.stop();
         if (selected.archived && !selected.remoteId().isBlank()) { advancedCommands.restoreArchived(selected); return; }
-        selected.closed = false;
+        selected.closed = false; selected.touch();
         sessionLoad++; readingSession = false; saveSession();
         active = null; elapsedTimer.stop();
         session = selected; sessions.selected = session.id;
@@ -880,36 +992,73 @@ public final class AiAssistantChatPanel extends JPanel implements Disposable {
         if (selectedTask != null) showTask(selectedTask);
         if (selectedTask == null && nativeSessions && session.providerId.equals("codex") && !session.remoteId().isEmpty()) readCodexSession(session.remoteId());
     }
-    JPopupMenu sessionMenu() {
-        JPopupMenu menu = new JPopupMenu();
-        JMenuItem newChat = new JMenuItem("+ Новый чат"); newChat.addActionListener(e -> clear.doClick()); menu.add(newChat);
-        boolean codex = nativeSessions && session.providerId.equals("codex");
-        JMenuItem reload = new JMenuItem("Обновить сессии Codex"); reload.setEnabled(codex && active == null && refresh.isEnabled());
-        reload.addActionListener(e -> refresh.doClick()); menu.add(reload);
-        JMenuItem uid = new JMenuItem("Открыть по UID…"); uid.setEnabled(codex && active == null);
-        uid.addActionListener(e -> openUid.doClick()); menu.add(uid);
-        JMenuItem renameItem = new JMenuItem("Переименовать…"); renameItem.addActionListener(e -> rename.doClick()); menu.add(renameItem);
-        JMenuItem copy = new JMenuItem("Копировать UID");
-        copy.addActionListener(e -> com.intellij.openapi.ide.CopyPasteManager.getInstance().setContents(
-                new java.awt.datatransfer.StringSelection(session.remoteId().isEmpty() ? session.id : session.remoteId())));
-        menu.add(copy);
-        JMenuItem localArchive = new JMenuItem("Сохранённая локальная история…"); localArchive.setEnabled(!session.localArchive.isEmpty());
-        localArchive.addActionListener(e -> showLocalArchive()); menu.add(localArchive); menu.addSeparator();
-        JMenuItem close = new JMenuItem("Завершить текущую сессию");
-        close.addActionListener(e -> finishSession()); menu.add(close); menu.addSeparator();
-        ButtonGroup group = new ButtonGroup();
-        for (var item : sessions.sessions) {
-            JRadioButtonMenuItem entry = PlainText.disableHtml(new JRadioButtonMenuItem());
-            entry.setSelected(item == session); entry.setText((taskRunner.task(item.id) != null && taskRunner.task(item.id).active() ? taskRunner.task(item.id).status + " · " : item.closed ? "Завершена · " : "") + item.title + " · " + item.providerId + " · "
-                    + (item.remoteId().isEmpty() ? item.id : item.remoteId()));
-            entry.putClientProperty("html.disable", true);
-            entry.setActionCommand(item.id); entry.addActionListener(e -> selectSession(item));
-            group.add(entry); menu.add(entry);
+    private void showSessionBrowser() {
+        if (sessionsDialog != null) {
+            sessionsDialog.getWindow().toFront(); sessionsDialog.getWindow().requestFocus(); return;
         }
-        return menu;
+        saveSession();
+        var commands = new SessionBrowserDialog.Commands(() -> clear.doClick(), () -> refreshCodexSessions(true),
+                this::promptSessionUid, this::renameSession, target ->
+                com.intellij.openapi.ide.CopyPasteManager.getInstance().setContents(new java.awt.datatransfer.StringSelection(
+                        target.remoteId().isBlank() ? target.id : target.remoteId())), this::showLocalArchive, target -> {
+                    if (target == session) finishSession();
+                    else { taskRunner.cancel(target.id); target.closed = true; refreshSessions(); }
+                }, target -> deleteBrowserSessions(java.util.List.of(target)), this::deleteBrowserSessions, (target, parent) -> advancedCommands.exportSession(target, parent, text -> {
+                    if (sessionsDialog != null) sessionsDialog.showStatus(text);
+                }), nativeSessions && session.providerId.equals("codex"));
+        var dialog = new SessionBrowserDialog(project, () -> java.util.List.copyOf(sessions.sessions), () -> session,
+                this::sessionPreview, commands, this::selectSession, () -> sessionsDialog = null);
+        sessionsDialog = dialog;
+        dialog.setUnrestrictedLinks(() -> sessions.unrestrictedAccess);
+        dialog.show();
+        dialog.getWindow().setLocationRelativeTo(com.intellij.openapi.wm.WindowManager.getInstance().getFrame(project));
     }
-    private void showLocalArchive() {
-        var messages = java.util.List.copyOf(session.localArchive);
+    private void deleteBrowserSessions(java.util.List<ChatSessions.Session> targets) {
+        advancedCommands.deleteSessions(targets, () -> {
+            sessionInventoryVersion++; sessionLoad++; readingSession = false; busy(active != null);
+            if (sessionsDialog != null) sessionsDialog.refreshSessions();
+        }, error -> {
+            status.setText(error); if (sessionsDialog != null) sessionsDialog.showStatus(error);
+        });
+    }
+    private void promptSessionUid() {
+        String id = Messages.showInputDialog(project, "UID существующей сессии Codex этого проекта:", "Открыть сессию", null);
+        if (id != null && !id.isBlank()) readCodexSession(id.trim());
+    }
+    private void renameSession(ChatSessions.Session target) {
+        String title = Messages.showInputDialog(project, "Название сессии:", "Переименовать", null, target.title, null);
+        if (title == null || title.isBlank()) return;
+        target.title = title.strip(); target.customTitle = true;
+        if (target == session) { showUid(); saveSession(); }
+    }
+    private java.util.concurrent.Callable<SessionBrowserDialog.Preview> sessionPreview(ChatSessions.Session target) {
+        var messages = java.util.List.copyOf(target.messages);
+        var images = java.util.Map.copyOf(target.imageMarkers);
+        String history = target.history, id = target.remoteId();
+        Path root = target.workingDirectory.isBlank() ? workingRoot() : Path.of(target.workingDirectory);
+        var task = taskRunner.task(target.id);
+        boolean readNative = nativeSessions && target.providerId.equals("codex") && !id.isBlank()
+                && !target.archived && (task == null || !task.active());
+        String binary = CodexSettings.getInstance().getExecutablePath();
+        return () -> {
+            var shown = messages;
+            String note = "";
+            if (readNative) {
+                var found = project.getService(org.agty.aiassistant.execution.ChatExecutionService.class).connections().read(binary, root, id);
+                shown = java.util.List.copyOf(found.messages);
+                note = found.historyCursor.isBlank() ? ""
+                        : "Последние сообщения. Более ранняя история доступна после открытия сессии.";
+            } else if (shown.isEmpty() && !history.isBlank()) {
+                var legacy = new ChatSessions.Message(); legacy.id = "session-preview-history";
+                legacy.title = "История сессии"; legacy.markdown = history; shown = java.util.List.of(legacy);
+                note = "Локальная история сессии";
+            }
+            return new SessionBrowserDialog.Preview(shown, images, shown.isEmpty() ? "В этой сессии пока нет сообщений." : note);
+        };
+    }
+
+    private void showLocalArchive(ChatSessions.Session target) {
+        var messages = java.util.List.copyOf(target.localArchive);
         ApplicationManager.getApplication().executeOnPooledThread(() -> {
             try {
                 StringBuilder text = new StringBuilder("# Локальные сообщения до перечитывания Codex\n\n");
@@ -923,19 +1072,20 @@ public final class AiAssistantChatPanel extends JPanel implements Disposable {
             } catch (Exception e) { ApplicationManager.getApplication().invokeLater(() -> { if (!disposed) status.setText(e.getMessage()); }); }
         });
     }
-    private void finishSession() {
+    void finishSession() {
         String provider = session.providerId;
         cancel(); saveSession(); session.closed = true;
         var next = sessions.sessions.stream().filter(item -> !item.closed && item.providerId.equals(provider))
                 .reduce((first, last) -> last).orElse(null);
         if (next == null) { next = sessions.create(); next.providerId = provider; }
         selectSession(next);
-        status.setText("Сессия завершена. Её можно снова открыть в меню «Чаты».");
+        status.setText("Сессия завершена. Её можно снова открыть в окне «Сессии».");
     }
     private ChatProviderRegistry.Choice selectedProvider() {
         return providers.stream().filter(p -> p.id().equals(session.providerId)).findFirst().orElse(null);
     }
     private void refreshSessions() {
+        if (sessionsDialog != null) sessionsDialog.syncCurrentSession();
         project.getService(org.agty.aiassistant.help.CommandHelpService.class).updateContext(commandContext());
         loadingSession = true;
         providerPicker.removeAllItems();
@@ -1001,7 +1151,7 @@ public final class AiAssistantChatPanel extends JPanel implements Disposable {
     }
     private void loadSession() {
         int queued = taskRunner.queuedMessages(session).size();
-        queueButton.setText("В очереди: " + queued); queueButton.setVisible(queued > 0);
+        updateQueueButton();
         olderHistoryButton.setVisible(!session.historyCursor.isBlank());
         olderHistoryButton.setEnabled(!loadingOlderHistory.contains(session.id));
         pendingRequestButton.setVisible(false);
@@ -1026,6 +1176,32 @@ public final class AiAssistantChatPanel extends JPanel implements Disposable {
         transcript.message("AGTY AI Assistant", "Задайте вопрос о проекте. **Enter** — отправить, **Shift+Enter** — новая строка.\n\n"
                 + "Ответы поддерживают Markdown и ссылки на исходники. Карточки хода работы можно раскрывать.\n\n"
                 + "Выберите LLM под полем ввода. История и последняя выбранная сессия сохраняются для этого проекта.");
+    }
+
+    private void preserveVoiceDraft(String targetId, String text) {
+        if (text.isBlank()) return;
+        sessions.sessions.stream().filter(target -> target.id.equals(targetId)).findFirst().ifPresent(target -> {
+            String draft = target == session ? input.getText() : target.draft;
+            String combined = draft.isBlank() ? text : draft + "\n\n" + text;
+            if (target == session) { input.setText(combined); saveSession(); } else target.draft = combined;
+        });
+    }
+    private void insertVoiceDraft(String text) {
+        if (disposed || project.isDisposed() || readingSession) throw new IllegalStateException("Дождитесь загрузки чата.");
+        preserveVoiceDraft(session.id, text);
+    }
+    private String attachVoiceCurrentFile() {
+        if (disposed || project.isDisposed() || readingSession) throw new IllegalStateException("Дождитесь загрузки чата.");
+        var root = workingRoot(); var policy = new ProjectAccessPolicy(root); policy.request(false).requireAllowed();
+        var collected = ProjectContextCollector.currentFile(project, root, policy);
+        if (collected.items().isEmpty()) throw new IllegalStateException(collected.notes().isEmpty() ? "Нет открытого текстового файла." : collected.notes().getFirst());
+        addCollectedContext(collected); return "Прикреплён файл: " + collected.items().getFirst().location();
+    }
+    private void deliverVoice(String text) { deliverVoice(text, active != null); }
+    private void deliverVoice(String text, boolean queue) {
+        if (disposed || project.isDisposed() || readingSession) throw new IllegalStateException("Дождитесь загрузки чата.");
+        if (!dispatchQuestion(text, queue, false)) throw new IllegalStateException(status.getText());
+        saveSession();
     }
 
     private void send() {
@@ -1059,25 +1235,52 @@ public final class AiAssistantChatPanel extends JPanel implements Disposable {
     }
 
     private void showSendChoices(String question) {
-        JPanel choices = new JPanel(new GridLayout(0, 1, 0, 4));
-        choices.setBorder(JBUI.Borders.empty(8));
-        choices.add(PlainText.label("Как передать сообщение?"));
-        String[] labels = {"Уточнить текущую задачу", "В очередь", "Оставить в черновике"};
+        var target = session;
+        var expectedTask = taskRunner.task(target.id);
         var popup = new com.intellij.openapi.ui.popup.JBPopup[1];
-        for (int i = 0; i < labels.length; i++) {
-            int choice = i;
-            JButton button = new JButton(labels[i]);
-            button.addActionListener(e -> {
-                popup[0].cancel();
-                if (choice < 2) sendQuestionWithImages(question, choice == 1, choice == 0);
-            });
-            choices.add(button);
-        }
+        var choices = new SendChoicesPanel(choice -> {
+            popup[0].cancel();
+            if (disposed || project.isDisposed() || session != target) return;
+            if (choice == 0 && (expectedTask == null || !expectedTask.active() || taskRunner.task(target.id) != expectedTask)) {
+                showFinishedClarification(target, question); return;
+            }
+            if (choice < 2) sendQuestionWithImages(question, choice == 1, choice == 0);
+        }, () -> popup[0].cancel());
         popup[0] = com.intellij.openapi.ui.popup.JBPopupFactory.getInstance()
-                .createComponentPopupBuilder(choices, (JComponent) choices.getComponent(1)).setRequestFocus(true)
+                .createComponentPopupBuilder(choices, choices.focusComponent()).setRequestFocus(true)
                 .setCancelOnClickOutside(true).createPopup();
+        popup[0].addListener(new com.intellij.openapi.ui.popup.JBPopupListener() {
+            @Override public void onClosed(com.intellij.openapi.ui.popup.LightweightWindowEvent event) { choices.deactivate(); }
+        });
         JComponent anchor = input.getParent() instanceof JViewport viewport ? viewport : input;
         popup[0].show(new com.intellij.ui.awt.RelativePoint(anchor, new Point(0, -choices.getPreferredSize().height)));
+    }
+
+    private void showFinishedClarification(ChatSessions.Session target, String question) {
+        if (disposed || project.isDisposed()) return;
+        if (session != target) { preserveVoiceDraft(target.id, question); return; }
+        String priorDraft = input.getText().equals(question) ? "" : input.getText();
+        if (!input.getText().equals(question)) preserveVoiceDraft(target.id, question);
+        String offeredDraft = input.getText();
+        final var popup = new com.intellij.openapi.ui.popup.JBPopup[1];
+        var currentTask = taskRunner.task(target.id);
+        String heading = currentTask == null || !currentTask.active() ? "Предыдущая задача завершена" : "Уточнение не доставлено";
+        var choices = new SendChoicesPanel(heading, new String[]{"Отправить как следующую задачу", "Удалить уточнение", "Оставить в черновике"}, choice -> {
+            popup[0].cancel();
+            if (disposed || session != target) return;
+            if (choice == 0) {
+                if (dispatchQuestion(question, taskRunner.task(target.id) != null && taskRunner.task(target.id).active(), false)
+                        && input.getText().equals(offeredDraft)) input.setText(priorDraft);
+            } else if (choice == 1 && input.getText().equals(offeredDraft)) input.setText(priorDraft);
+        }, () -> popup[0].cancel());
+        popup[0] = com.intellij.openapi.ui.popup.JBPopupFactory.getInstance()
+                .createComponentPopupBuilder(choices, choices.focusComponent()).setRequestFocus(true).setCancelOnClickOutside(true).createPopup();
+        popup[0].addListener(new com.intellij.openapi.ui.popup.JBPopupListener() {
+            @Override public void onClosed(com.intellij.openapi.ui.popup.LightweightWindowEvent event) { choices.deactivate(); }
+        });
+        JComponent anchor = input.getParent() instanceof JViewport viewport ? viewport : input;
+        if (anchor.isShowing()) popup[0].show(new com.intellij.ui.awt.RelativePoint(anchor, new Point(0, -choices.getPreferredSize().height)));
+        else popup[0].dispose();
     }
 
     private static boolean sameTurnSettings(RequestOptions running, RequestOptions next) {
@@ -1087,19 +1290,34 @@ public final class AiAssistantChatPanel extends JPanel implements Disposable {
                 && running.serviceTier().equals(next.serviceTier()) && running.cyberAccessProgram().equals(next.cyberAccessProgram());
     }
 
+    private void updateQueueButton() {
+        int count = taskRunner.queuedMessages(session).size();
+        boolean paused = session.queuePaused || taskRunner.queueWaitingForEdits(session);
+        queueButton.setText(paused ? "Очередь на паузе · задач: " + count : "В очереди: " + count);
+        queueButton.setVisible(count > 0 || paused);
+        queueButton.setOpaque(paused); queueButton.setContentAreaFilled(paused);
+        queueButton.setBackground(paused ? new com.intellij.ui.JBColor(0xffe2e2, 0x592f34) : UIManager.getColor("Button.background"));
+        queueButton.setForeground(paused ? new com.intellij.ui.JBColor(0x922525, 0xffc6ca) : UIManager.getColor("Button.foreground"));
+        queueButton.putClientProperty("JButton.backgroundColor", paused ? queueButton.getBackground() : null);
+        queueButton.putClientProperty("JButton.textColor", paused ? queueButton.getForeground() : null);
+        queueButton.setFont(queueButton.getFont().deriveFont(paused ? Font.BOLD : Font.PLAIN));
+    }
+
+    private QueueDialog queueDialog;
     private void showQueue() {
+        if (queueDialog != null && !queueDialog.isDisposed()) { if (queueDialog.getWindow() != null) queueDialog.getWindow().toFront(); return; }
         var target = session;
-        try (var pause = taskRunner.pauseQueue(target)) {
-            var dialog = new QueueDialog(project, taskRunner, target);
-            dialog.showAndGet();
-            if (dialog.draft() != null) {
-                String current = input.getText();
-                input.setText(current.isBlank() ? dialog.draft() : current + "\n\n" + dialog.draft());
-            }
-            saveSession();
-        } catch (Exception e) { status.setText("Очередь: " + e.getMessage()); }
-        int queued = taskRunner.queuedMessages(session).size();
-        queueButton.setText("В очереди: " + queued); queueButton.setVisible(queued > 0);
+        final QueueDialog[] view = new QueueDialog[1];
+        view[0] = new QueueDialog(project, taskRunner, target,
+                question -> !disposed && session == target && dispatchQuestion(question, true, false), () -> {
+            if (disposed || project.isDisposed()) return;
+            if (view[0].draft() != null) preserveVoiceDraft(target.id, view[0].draft());
+            if (session == target) saveSession();
+            queueDialog = null;
+            int count = taskRunner.queuedMessages(session).size();
+            updateQueueButton();
+        });
+        queueDialog = view[0]; queueDialog.show();
     }
 
     public void submitEditorAction(String question, CollectedContext context) {
@@ -1119,32 +1337,33 @@ public final class AiAssistantChatPanel extends JPanel implements Disposable {
         }
         send();
     }
-    private void sendQuestion(String question) { sendQuestion(question, false); }
-    private void sendQuestion(String question, boolean queue) {
+    private void sendQuestion(String question) {
         sendQuestionWithImages(question.isBlank() && !imageAttachments(question).isEmpty()
-                ? "Опиши приложенное изображение." : question, queue);
+                ? "Опиши приложенное изображение." : question, false, false);
     }
-    private void sendQuestionWithImages(String question, boolean queue) { sendQuestionWithImages(question, queue, false); }
     private void sendQuestionWithImages(String question, boolean queue, boolean steer) {
-        if (disposed || project.isDisposed()) return;
-        if (project.getService(org.agty.aiassistant.execution.ChatExecutionService.class).reserved(session.id)) { status.setText("Операция с чатом ещё выполняется."); return; }
-        if (pendingImagePastes > 0) { status.setText("Дождитесь прикрепления изображения."); return; }
-        if (question.isBlank()) return;
+        if (dispatchQuestion(question, queue, steer)) input.setText("");
+    }
+    private boolean dispatchQuestion(String question, boolean queue, boolean steer) {
+        if (disposed || project.isDisposed()) return false;
+        if (project.getService(org.agty.aiassistant.execution.ChatExecutionService.class).reserved(session.id)) { status.setText("Операция с чатом ещё выполняется."); return false; }
+        if (pendingImagePastes > 0) { status.setText("Дождитесь прикрепления изображения."); return false; }
+        if (question.isBlank()) return false;
         String root = session.workingDirectory.isBlank() ? project.getBasePath() : session.workingDirectory;
-        if (root == null) { status.setText("Откройте локальный проект."); return; }
+        if (root == null) { status.setText("Откройте локальный проект."); return false; }
         final Path rootPath = Path.of(root);
         final ProjectAccessPolicy policy;
         try { policy = new ProjectAccessPolicy(rootPath); }
-        catch (RuntimeException e) { status.setText(e.getMessage()); return; }
+        catch (RuntimeException e) { status.setText(e.getMessage()); return false; }
         ProjectAccessPolicy.Verdict accessVerdict = policy.request(sessions.writeAccess);
-        if (!accessVerdict.allowed()) { status.setText(accessVerdict.message()); return; }
+        if (!accessVerdict.allowed()) { status.setText(accessVerdict.message()); return false; }
         if ((session.remoteId().isEmpty() ? history.length() : 0) + question.length() > MAX_HISTORY) {
             status.setText("Лимит диалога 100 000 символов. Начните новый диалог или сократите запрос.");
-            return;
+            return false;
         }
         if (session.providerId.equals("codex") && session.selectedModel.isBlank()) {
             status.setText("Выберите модель Codex в нижней строке перед отправкой.");
-            return;
+            return false;
         }
         final ChatProvider provider;
         try {
@@ -1155,7 +1374,7 @@ public final class AiAssistantChatPanel extends JPanel implements Disposable {
                         project.getService(org.agty.aiassistant.execution.ChatExecutionService.class).connections(), sessions.experimentalApi)
                     : choice.factory().get();
         }
-        catch (RuntimeException e) { status.setText(e.getMessage()); return; }
+        catch (RuntimeException e) { status.setText(e.getMessage()); return false; }
         final boolean writeAccess = sessions.writeAccess;
         final boolean unrestrictedAccess = sessions.unrestrictedAccess;
         CollectedContext requestContext = requestContext(rootPath, policy);
@@ -1182,27 +1401,28 @@ public final class AiAssistantChatPanel extends JPanel implements Disposable {
         java.util.function.Supplier<String> contextScope = () -> rootPath.toAbsolutePath().normalize() + "\n" + options.model();
         org.agty.aiassistant.context.ContextDelivery delivery = target.providerId.equals("codex") ? target.contextDelivery : null;
         if (steer) {
-            if (!options.attachments().isEmpty()) { status.setText("Изображения отправляются новым сообщением. Выберите «В очередь»."); return; }
+            if (!options.attachments().isEmpty()) { status.setText("Изображения отправляются новым сообщением. Выберите «В очередь»."); return false; }
             var current = taskRunner.task(target.id);
-            if (current == null || !current.active()) { sendQuestionWithImages(question, false); return; }
+            if (current == null || !current.active()) { showFinishedClarification(target, question); return false; }
             var running = current.request.options();
             if (!sameTurnSettings(running, options)) {
-                sendQuestionWithImages(question, true);
+                if (!dispatchQuestion(question, true, false)) return false;
                 status.setText("Настройки задачи изменены: сообщение добавлено в очередь с новыми настройками.");
-                return;
+                return true;
             }
             var clarification = org.agty.aiassistant.context.ContextGuard.clarification(current.request, requestContext.items(), delivery, contextScope);
-            taskRunner.steer(target.id, prompt, question, clarification); input.setText(""); return;
+            taskRunner.steer(target.id, prompt, question, clarification, () -> showFinishedClarification(target, question)); return true;
         }
         if (queue) {
             try {
                 saveSession(); taskRunner.enqueue(target, () -> org.agty.aiassistant.context.ContextGuard.protect(provider.newRequest(options.withSession(target.remoteId())), requestContext.items(), delivery, contextScope), rootPath, prompt, question, provider.name(), writeAccess || unrestrictedAccess);
-                input.setText(""); status.setText("Сообщение добавлено в очередь");
+                status.setText("Сообщение добавлено в очередь");
+                return true;
             } catch (Exception e) { status.setText(e.getMessage()); }
-            return;
+            return false;
         }
         try { run = org.agty.aiassistant.context.ContextGuard.protect(provider.newRequest(options), requestContext.items(), delivery, contextScope); }
-        catch (RuntimeException e) { status.setText(e.getMessage()); return; }
+        catch (RuntimeException e) { status.setText(e.getMessage()); return false; }
         rememberPrompt(question);
         if (session.history.isEmpty() && session.title.equals("Новая сессия")) {
             session.title = question.replaceAll("\\s+", " ");
@@ -1212,8 +1432,8 @@ public final class AiAssistantChatPanel extends JPanel implements Disposable {
         saveSession();
         try {
             taskRunner.start(session, run, rootPath, prompt, question, provider.name(), writeAccess || unrestrictedAccess);
-            input.setText("");
-        } catch (Exception e) { active = null; busy(false); status.setText(e.getMessage()); }
+            return true;
+        } catch (Exception e) { active = null; busy(false); status.setText(e.getMessage()); return false; }
     }
 
     private void showTask(TaskRunner.Task task) {
@@ -1245,8 +1465,7 @@ public final class AiAssistantChatPanel extends JPanel implements Disposable {
             text += " · " + elapsed(duration / 1000);
         int queued = taskRunner.queuedMessages(task.session).size();
         status.setText(text);
-        queueButton.setText("В очереди: " + queued);
-        queueButton.setVisible(queued > 0);
+        updateQueueButton();
         showTotalTime(session.totalTaskMillis + (task.active() ? duration : 0));
     }
 
@@ -1720,6 +1939,7 @@ public final class AiAssistantChatPanel extends JPanel implements Disposable {
     private void busy(boolean value) {
         access.setEnabled(!readingSession && !sessions.unrestrictedAccess);
         unrestricted.setEnabled(!readingSession);
+        voiceButton.setEnabled(!readingSession);
         includeContext.setEnabled(!readingSession);
         addContextButton.setEnabled(!readingSession);
         contextButton.setEnabled(!readingSession);
@@ -1746,6 +1966,9 @@ public final class AiAssistantChatPanel extends JPanel implements Disposable {
     }
 
     @Override public void dispose() {
+        gitSnapshotWarning.dispose();
+        if (voiceInput != null) { voiceInput.close(); voiceInput = null; }
+        if (sessionsDialog != null) sessionsDialog.close(com.intellij.openapi.ui.DialogWrapper.CANCEL_EXIT_CODE);
         sessionLoad++;
         stopScaleUpdates.run();
         ChatAppearance.getInstance().removeListener(appearanceListener);

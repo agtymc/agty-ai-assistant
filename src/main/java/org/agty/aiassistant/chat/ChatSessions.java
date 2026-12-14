@@ -36,8 +36,12 @@ public final class ChatSessions implements PersistentStateComponent<ChatSessions
         @com.intellij.util.xmlb.annotations.Transient
         public final org.agty.aiassistant.context.ContextDelivery contextDelivery = new org.agty.aiassistant.context.ContextDelivery();
         public List<String> queuedMessages = new ArrayList<>();
+        public boolean queuePaused;
         public List<String> promptHistory = new ArrayList<>();
         public String historyCursor = "";
+        public long lastAccessedAtMillis, updatedAtMillis;
+        public long recentAtMillis() { return Math.max(lastAccessedAtMillis, updatedAtMillis); }
+        public void touch() { lastAccessedAtMillis = Math.max(lastAccessedAtMillis, System.currentTimeMillis()); }
         public long lastSuccessfulTaskMillis = -1;
         public long totalTaskMillis;
         public String tokenUsage = "", effectiveModel = "", selectedModel = "", reasoningEffort = "", confirmedThreadId = "";
@@ -59,6 +63,7 @@ public final class ChatSessions implements PersistentStateComponent<ChatSessions
         @Override public String toString() { return title + "  ·  " + (remoteId().isEmpty() ? "локальная " + id.substring(0, 8) : remoteId()); }
     }
     public static final class ProjectSessions {
+        @com.intellij.util.xmlb.annotations.Transient public final Set<String> deletedThreads = new HashSet<>();
         public String selected = "";
         public boolean writeAccess;
         public boolean unrestrictedAccess;
@@ -74,7 +79,7 @@ public final class ChatSessions implements PersistentStateComponent<ChatSessions
             return sessions.getLast();
         }
         public Session create() {
-            Session session = new Session();
+            Session session = new Session(); session.touch();
             sessions.add(session);
             selected = session.id;
             return session;

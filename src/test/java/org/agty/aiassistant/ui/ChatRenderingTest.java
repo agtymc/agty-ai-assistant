@@ -171,6 +171,9 @@ class ChatRenderingTest {
             });
             assertTrue(entered.await(5, java.util.concurrent.TimeUnit.SECONDS), taskRef.get().status);
             assertEquals("original\n", java.nio.file.Files.readString(path), "Preflight must save the actual cwd document before capturing its base");
+            var planned = com.google.gson.JsonParser.parseString("{\"changes\":[{\"path\":\"file.txt\",\"kind\":{\"type\":\"update\"}}]}").getAsJsonObject();
+            taskRef.get().workspace.plan("change", planned);
+            taskRef.get().workspace.captureBeforeApproval("change");
             java.nio.file.Files.writeString(path, "agent\n");
             com.intellij.testFramework.EdtTestUtil.runInEdtAndWait(() -> com.intellij.openapi.application.WriteAction.run(() -> {
                 var file = com.intellij.openapi.vfs.LocalFileSystem.getInstance().refreshAndFindFileByNioFile(path);
@@ -260,9 +263,10 @@ class ChatRenderingTest {
                                 assertEquals("Готово · 1 мин 13 с", ((JLabel) named(panel, "chat-status")).getText());
                                 assertEquals("Всего 17 мин 7 с", ((JLabel) named(panel, "total-task-time")).getText());
                                 var composerToolbar = (Container) named(panel, "composer-toolbar");
-                                assertEquals(8, composerToolbar.getComponentCount());
-                                assertSame(named(panel, "image-attachments"), composerToolbar.getComponent(6));
-                                assertSame(named(panel, "status-command"), composerToolbar.getComponent(7));
+                                assertEquals(11, composerToolbar.getComponentCount());
+                                assertSame(named(panel, "image-attachments"), composerToolbar.getComponent(8));
+                                assertSame(named(panel, "voice-input"), composerToolbar.getComponent(9));
+                                assertSame(named(panel, "status-command"), composerToolbar.getComponent(10));
                                 for (var control : composerToolbar.getComponents()) {
                                     assertTrue(control.getY() >= 0 && control.getY() + control.getHeight() <= composerToolbar.getHeight(),
                                             control.getName() + " is clipped vertically at " + width + "/" + scale);
@@ -416,11 +420,32 @@ class ChatRenderingTest {
             ChatTranscript chat = new ChatTranscript(project, s -> {});
             try {
                 chat.event("request", "Model", new ChatEvent(ChatEvent.Kind.MESSAGE, "same", "", "old text", false));
-                chat.event("request", "Model", new ChatEvent(ChatEvent.Kind.MESSAGE, "same", "", "## Final heading\n\n```java\npublic class Demo {}\n```", true));
+                chat.event("request", "Model", new ChatEvent(ChatEvent.Kind.MESSAGE, "same", "", "## Final heading\n\n```json\n{\"name\": \"Demo\"}\n```", true));
                 chat.event("cancelled", "Model", new ChatEvent(ChatEvent.Kind.ACTIVITY, "tool", "Search", "Looking for files", false));
+                chat.message("/status", "Состояние\n\n- **Модель:** `test`\n\n- Лимиты\n  1. Вложенный пункт");
                 chat.finishRequest("cancelled", false);
                 JEditorPane view = find(chat);
                 PlatformTestUtil.waitWithEventsDispatching("Markdown not rendered", () -> view.getText().contains("Final heading"), 5);
+                var document = (javax.swing.text.html.HTMLDocument) view.getDocument();
+                var styles = document.getStyleSheet();
+                for (String tag : java.util.List.of("ul", "ol")) {
+                    assertEquals("8px", styles.getRule(tag).getAttribute(javax.swing.text.html.CSS.Attribute.MARGIN_TOP).toString());
+                }
+                for (String tag : java.util.List.of("td", "th")) {
+                    assertEquals("6px", styles.getRule(tag).getAttribute(javax.swing.text.html.CSS.Attribute.PADDING_LEFT).toString());
+                }
+                String visible = document.getText(0, document.getLength());
+                assertTrue(visible.contains("Ответ · Model"));
+                assertFalse(visible.contains("Ответ · /status"));
+                view.setSize(300, 2000);
+                var heading = view.modelToView2D(visible.indexOf("Состояние"));
+                var first = view.modelToView2D(visible.indexOf("Модель:"));
+                var second = view.modelToView2D(visible.indexOf("Лимиты"));
+                var nested = view.modelToView2D(visible.indexOf("Вложенный"));
+                assertTrue(first.getY() >= heading.getMaxY());
+                assertTrue(second.getY() >= first.getMaxY());
+                assertTrue(nested.getY() >= second.getMaxY());
+                assertTrue(nested.getX() > second.getX());
                 assertFalse(view.getText().contains("old text"));
                 assertTrue(view.getText().contains("<h2>"));
                 assertTrue(view.getText().contains("<font color="));
@@ -432,6 +457,44 @@ class ChatRenderingTest {
         });
         if (failure.get() != null) throw new AssertionError(failure.get());
     }
+    @Test void shortReplyPaintsALeftAlignedRectangularBubbleInSwing() throws Exception {
+        SwingUtilities.invokeAndWait(() -> {
+            var chat = new ChatTranscript(project, status -> {});
+            try {
+                chat.event("turn", "Codex", new ChatEvent(ChatEvent.Kind.ACTIVITY, "command", "Команда", "Поиск", true));
+                chat.event("turn", "Codex", new ChatEvent(ChatEvent.Kind.MESSAGE, "answer", "", "Готово", true));
+                var pane = find(chat);
+                PlatformTestUtil.waitWithEventsDispatching("Reply was not rendered", () -> pane.getText().contains("Codex"), 5);
+                var doc = (javax.swing.text.html.HTMLDocument) pane.getDocument();
+                var sheet = doc.getStyleSheet();
+                int fill = sheet.getBackground(sheet.getRule("div.replybubble")).getRGB();
+                int background = sheet.getBackground(sheet.getRule("body")).getRGB();
+                assertNotEquals(background, fill);
+                var image = new java.awt.image.BufferedImage(640, 480, java.awt.image.BufferedImage.TYPE_INT_RGB);
+                pane.setSize(image.getWidth(), image.getHeight());
+                var g = image.createGraphics();
+                try { pane.paint(g); } finally { g.dispose(); }
+                Rectangle bubble = null;
+                for (int y = 0; y < image.getHeight(); y++) {
+                    for (int x = 0; x < image.getWidth(); x++) {
+                        if (image.getRGB(x, y) != fill) continue;
+                        if (bubble == null) bubble = new Rectangle(x, y, 1, 1);
+                        else bubble.add(x, y);
+                    }
+                }
+                assertNotNull(bubble);
+                assertTrue(bubble.x < 60 && bubble.width < 400, bubble.toString());
+                assertEquals(fill, image.getRGB(bubble.x, bubble.y), "The fill must extend to the top-left corner");
+                String text = doc.getText(0, doc.getLength());
+                var reply = pane.modelToView2D(text.indexOf("Готово"));
+                var command = pane.modelToView2D(text.indexOf("Команда"));
+                assertTrue(bubble.contains(reply.getCenterX(), reply.getCenterY()));
+                assertFalse(bubble.contains(command.getCenterX(), command.getCenterY()));
+            } catch (javax.swing.text.BadLocationException e) { throw new AssertionError(e); }
+            finally { chat.dispose(); }
+        });
+    }
+
     @Test void codePreservesLinesIndentationAndWrapsLongTokens() throws Exception {
         AtomicReference<Throwable> failure = new AtomicReference<>();
         SwingUtilities.invokeAndWait(() -> {
@@ -477,7 +540,7 @@ class ChatRenderingTest {
                 assertTrue(store.project(projectKey()).current().title.startsWith("first draft"));
                 input.setCaretPosition(input.getDocument().getLength()); input.replaceSelection(" updated");
                 assertTrue(store.project(projectKey()).current().title.startsWith("first draft updated"));
-                menuItem(panel.sessionMenu(), "+ Новый чат").doClick();
+                panel.executeCommand(new org.agty.aiassistant.chat.SlashCommands.Invocation("/new", ""));
                 assertEquals(2, store.project(projectKey()).sessions.size());
                 assertEquals("", input.getText());
                 input.setText("second draft");
@@ -576,7 +639,7 @@ class ChatRenderingTest {
                 panel.resizeInputRows(5); assertEquals(5, input.getRows());
                 assertEquals(5, appearance.getState().inputRows);
                 assertNotNull(named(panel, "editor-resize-handle"));
-                menuItem(panel.sessionMenu(), "Завершить текущую сессию").doClick();
+                panel.finishSession();
                 assertTrue(initial.closed);
                 assertNotEquals(initial.id, store.project(projectKey()).selected);
                 assertEquals(2, store.project(projectKey()).sessions.size());
@@ -595,10 +658,7 @@ class ChatRenderingTest {
         if (failure.get() != null) throw new AssertionError(failure.get());
     }
     private static void selectMenuSession(AiAssistantChatPanel panel, String id) {
-        for (var component : panel.sessionMenu().getComponents()) if (component instanceof JRadioButtonMenuItem item && item.getActionCommand().equals(id)) {
-            item.doClick(); return;
-        }
-        throw new AssertionError("Missing session: " + id);
+        panel.selectSessionById(id);
     }
     @Test void changingLlmKeepsSeparateSessionsAndRestoresProviderOnReopen() throws Exception {
         AtomicReference<Throwable> failure = new AtomicReference<>();
@@ -735,12 +795,12 @@ class ChatRenderingTest {
         String page = "<!doctype html><html><head><meta charset='UTF-8'><style>" + css + "</style></head><body><main id='chat'>"
                 + "<div class='card user'><div class='title'>Вы</div>Покажи пример метода приветствия на Java.</div>"
                 + "<div class='card activity'><div class='title'>▸ Просмотр исходников · завершено</div></div>"
-                + "<div class='card assistant'><div class='title'>✦ Codex <a class='copy'>Копировать</a></div>" + content + "</div></main></body></html>";
+                + "<div class='card assistant'><div class='replybubble'><div class='title'>Ответ · Codex <a class='copy'>Копировать</a></div>" + content + "</div></div></main></body></html>";
         var output = java.nio.file.Path.of("build/reports/chat-preview.html");
         java.nio.file.Files.createDirectories(output.getParent()); java.nio.file.Files.writeString(output, page);
     }
-    @Test void javaCodeUsesMoreThanOneSyntaxColor() {
-        String html = CodeHighlighting.html(project, "java", "public class Demo { String text = \"hello\"; // comment\n}");
+    @Test void jsonCodeUsesMoreThanOneSyntaxColor() {
+        String html = CodeHighlighting.html(project, "json", "{\"name\": \"Demo\", \"count\": 42}");
         var matcher = java.util.regex.Pattern.compile("color=\"(#[a-f0-9]+)\"").matcher(html);
         var colors = new java.util.HashSet<String>();
         while (matcher.find()) colors.add(matcher.group(1));

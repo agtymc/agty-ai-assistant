@@ -54,28 +54,194 @@ final class SessionCommandActions {
         });
     }
     private void rpc(String method, JsonObject params, Consumer<JsonObject> result) {
-        var target = current();
+        rpc(current(), method, params, result, ignored -> {});
+    }
+    private void rpc(ChatSessions.Session target, String method, JsonObject params, Consumer<JsonObject> result, Consumer<String> failure) {
+        Path root = target.workingDirectory.isBlank() ? Path.of(host.project.getBasePath()) : Path.of(target.workingDirectory);
         boolean mutation = Set.of("thread/fork", "thread/delete", "thread/archive", "thread/approveGuardianDeniedAction").contains(method);
-        if (mutation && !service().reserve(target.id)) throw new IllegalStateException("Операция с чатом ещё выполняется.");
-        Path root = directory(); boolean experimental = host.sessions.get().experimentalApi;
+        var locked = new ArrayList<String>();
+        if (mutation) {
+            var affected = method.equals("thread/delete") ? SessionRemoval.affected(host.sessions.get().sessions, target) : List.of(target);
+            for (var item : affected) {
+                var task = service().runner().task(item.id);
+                if (task != null && task.active() || !service().reserve(item.id)) {
+                    locked.forEach(service()::release);
+                    throw new IllegalStateException("Завершите задачи и операции связанных сессий перед удалением или изменением.");
+                }
+                locked.add(item.id);
+            }
+        }
+        boolean experimental = host.sessions.get().experimentalApi;
         String binary = CodexSettings.getInstance().getExecutablePath(); host.status.accept("Выполняется " + method + "…");
         ApplicationManager.getApplication().executeOnPooledThread(() -> {
             try {
                 var response = service().connections().call(binary, root, experimental, method, params);
                 ApplicationManager.getApplication().invokeLater(() -> {
-                    if (host.project.isDisposed()) return;
+                    if (host.project.isDisposed()) { locked.forEach(service()::release); return; }
                     try { responseTarget = target; result.accept(response); host.refresh.run(); }
-                    catch (Exception e) { host.status.accept(e.getMessage()); }
-                    finally { responseTarget = null; if (mutation) service().release(target.id); }
+                    catch (Exception e) { host.status.accept(e.getMessage()); failure.accept(e.getMessage()); }
+                    finally { responseTarget = null; locked.forEach(service()::release); }
                 });
             } catch (Exception e) {
-                if (mutation) service().release(target.id);
+                locked.forEach(service()::release);
                 ApplicationManager.getApplication().invokeLater(() -> { if (!host.project.isDisposed()) {
                     responseTarget = target; message("Ошибка команды", method + ": " + e.getMessage()); responseTarget = null;
+                    failure.accept(method + ": " + e.getMessage());
                     if (host.live.getAsBoolean() && current() == target) host.status.accept(method + ": " + e.getMessage());
                 } });
             }
         });
+    }
+    void deleteSession(ChatSessions.Session target, Runnable changed, Consumer<String> failure) {
+        deleteSession(target, changed, failure, true);
+    }
+    void deleteSessions(List<ChatSessions.Session> selected, Runnable changed, Consumer<String> failure) {
+        try {
+            var store = host.sessions.get();
+            var targets = selected.stream().distinct().toList();
+            if (targets.isEmpty()) return;
+            var affected = new LinkedHashSet<ChatSessions.Session>();
+            for (var target : targets) {
+                if (!store.sessions.contains(target)) throw new IllegalStateException("Сессия уже удалена. Обновите список.");
+                affected.addAll(SessionRemoval.affected(store.sessions, target));
+            }
+            for (var item : affected) {
+                var task = service().runner().task(item.id);
+                if (task != null && task.active() || service().reserved(item.id))
+                    throw new IllegalStateException("Сначала завершите задачи и операции отмеченных сессий и их дочерних чатов.");
+            }
+            String titles = targets.stream().map(item -> com.intellij.openapi.util.text.StringUtil.escapeXmlEntities(item.title))
+                    .collect(java.util.stream.Collectors.joining("<br>"));
+            String warning = "<html>Безвозвратно удалить отмеченные сессии (" + targets.size() + ")?<br><br>" + titles
+                    + "<br><br>Будет удалена история, включая дочерние чаты и локальные записи (всего: " + affected.size()
+                    + "). Файлы проекта не откатываются. Отменить удаление нельзя.</html>";
+            if (Messages.showDialog(host.project, warning, "Удаление сессий", new String[]{"Удалить", "Отмена"},
+                    1, Messages.getWarningIcon()) != 0) return;
+            deleteNext(new ArrayDeque<>(targets), changed, failure);
+        } catch (Exception e) { failure.accept(e.getMessage()); }
+    }
+    private void deleteNext(ArrayDeque<ChatSessions.Session> targets, Runnable changed, Consumer<String> failure) {
+        while (!targets.isEmpty()) {
+            var target = targets.removeFirst();
+            if (!host.sessions.get().sessions.contains(target)) continue;
+            deleteSession(target, () -> { changed.run(); deleteNext(targets, changed, failure); }, failure, false);
+            return;
+        }
+    }
+    private void deleteSession(ChatSessions.Session target, Runnable changed, Consumer<String> failure, boolean ask) {
+        try {
+            var store = host.sessions.get();
+            if (!store.sessions.contains(target)) throw new IllegalStateException("Сессия уже удалена.");
+            for (var item : SessionRemoval.affected(store.sessions, target)) {
+                var task = service().runner().task(item.id);
+                if (task != null && task.active() || service().reserved(item.id))
+                    throw new IllegalStateException("Сначала завершите задачи и операции выбранной сессии и её дочерних чатов.");
+            }
+            String warning = "<html>Безвозвратно удалить сессию «" + com.intellij.openapi.util.text.StringUtil.escapeXmlEntities(target.title) + "»?<br><br>"
+                    + "Будет удалена её история, включая связанные дочерние чаты и локальные записи. "
+                    + "Файлы проекта не откатываются. Отменить удаление нельзя.</html>";
+            if (ask && Messages.showDialog(host.project, warning, "Удаление сессии", new String[]{"Удалить", "Отмена"},
+                    1, Messages.getWarningIcon()) != 0) return;
+            Runnable remove = () -> {
+                var affected = SessionRemoval.affected(store.sessions, target);
+                boolean currentRemoved = affected.contains(current());
+                service().runner().forgetSessions(affected.stream().map(s -> s.id).collect(java.util.stream.Collectors.toSet()));
+                SessionRemoval.remove(store, affected);
+                if (host.live.getAsBoolean() && currentRemoved) host.newChat.run();
+                host.refresh.run(); changed.run();
+            };
+            if (target.remoteId().isBlank()) remove.run();
+            else {
+                var params = new JsonObject(); params.addProperty("threadId", target.remoteId());
+                rpc(target, "thread/delete", params, result -> remove.run(), failure);
+            }
+        } catch (Exception e) { failure.accept(e.getMessage()); }
+    }
+    void exportSession(ChatSessions.Session target, java.awt.Component parent, Consumer<String> status) {
+        try {
+            String title = target.title;
+            JFileChooser chooser = new JFileChooser(); chooser.setSelectedFile(new java.io.File(exportFileName(title)));
+            if (chooser.showSaveDialog(parent) != JFileChooser.APPROVE_OPTION) return;
+            Path output = chooser.getSelectedFile().toPath();
+            var export = new org.agty.aiassistant.security.SafeExport(output);
+            requireSavedExportDestination(export.target());
+            if (Files.exists(output, LinkOption.NOFOLLOW_LINKS) && !confirm("Перезаписать " + output + "?")) return;
+            var messages = new ArrayList<>(target.localArchive);
+            messages.addAll(target.messages);
+            String legacy = target.history, id = target.remoteId();
+            Path root = target.workingDirectory.isBlank() ? Path.of(host.project.getBasePath() == null ? "." : host.project.getBasePath()) : Path.of(target.workingDirectory);
+            var task = service().runner().task(target.id);
+            boolean readNative = target.providerId.equals("codex") && !id.isBlank() && !target.archived && (task == null || !task.active());
+            String cursor = target.historyCursor;
+            String binary = CodexSettings.getInstance().getExecutablePath();
+            int archiveSize = target.localArchive.size();
+            status.accept("Сохраняю сессию…");
+            ApplicationManager.getApplication().executeOnPooledThread(() -> {
+                try {
+                    var saved = new ArrayList<>(messages);
+                    if (readNative) {
+                        var nativeHistory = service().connections().read(binary, root, id);
+                        saved = new ArrayList<>(messages.subList(0, archiveSize));
+                        saved.addAll(nativeHistory.messages);
+                        cursorHistory(saved, archiveSize, nativeHistory.historyCursor,
+                                next -> service().connections().historyPage(binary, root, id, next));
+                    } else if (!cursor.isBlank()) {
+                        cursorHistory(saved, archiveSize, cursor,
+                                next -> service().connections().historyPage(binary, root, id, next));
+                    }
+                    if (saved.isEmpty() && !legacy.isBlank()) {
+                        var message = new ChatSessions.Message(); message.title = "История сессии"; message.markdown = legacy; saved.add(message);
+                    }
+                    var snapshot = List.copyOf(saved);
+                    export.stage(writer -> {
+                        writer.append("# ").append(exportHeading(title)).append("\n\n");
+                        for (var message : snapshot) writer.append("## ").append(message.title).append("\n\n")
+                                .append(org.agty.aiassistant.history.MessageArtifacts.getInstance().text(message)).append("\n\n");
+                    });
+                    ApplicationManager.getApplication().invokeLater(() -> {
+                        try (export) {
+                            if (host.project.isDisposed()) return;
+                            WriteAction.run(() -> {
+                                requireSavedExportDestination(export.target()); export.commit();
+                                com.intellij.openapi.vfs.LocalFileSystem.getInstance().refreshAndFindFileByNioFile(export.target());
+                            });
+                            status.accept("Экспортировано: " + output);
+                        } catch (Exception e) { status.accept("Экспорт не выполнен: " + e.getMessage()); }
+                    });
+                } catch (Exception e) {
+                    try { export.close(); } catch (Exception cleanup) { e.addSuppressed(cleanup); }
+                    ApplicationManager.getApplication().invokeLater(() -> status.accept("Экспорт не выполнен: " + e.getMessage()));
+                }
+            });
+        } catch (Exception e) { status.accept("Экспорт не выполнен: " + e.getMessage()); }
+    }
+    static String exportFileName(String title) {
+        String name = title.replaceAll("[\\p{Cntrl}\\\\/:*?\"<>|]", "_").strip().replaceAll("[. ]+$", "");
+        if (name.isBlank()) name = "Сессия";
+        if (name.matches("(?i)(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\\..*)?")) name = "_" + name;
+        if (name.length() > 80) name = name.substring(0, name.offsetByCodePoints(0, Math.min(80, name.codePointCount(0, name.length()))));
+        return name + ".md";
+    }
+    static String exportHeading(String title) {
+        String text = title.replaceAll("\\s+", " ").strip();
+        if (text.isBlank()) text = "Сессия";
+        var heading = new StringBuilder();
+        for (char character : text.toCharArray()) {
+            if (character == 92 || "`*_{}[]()#+.!<>|".indexOf(character) >= 0) heading.append((char) 92);
+            heading.append(character);
+        }
+        return heading.toString();
+    }
+    @FunctionalInterface interface HistoryPageLoader {
+        org.agty.aiassistant.core.CodexSessionClient.HistoryPage load(String cursor) throws Exception;
+    }
+    static void cursorHistory(List<ChatSessions.Message> messages, int archiveSize, String cursor, HistoryPageLoader loader) throws Exception {
+        var visited = new HashSet<String>();
+        while (!cursor.isBlank()) {
+            if (!visited.add(cursor)) throw new java.io.IOException("Codex повторил курсор истории.");
+            var page = loader.load(cursor);
+            messages.addAll(archiveSize, page.messages()); cursor = page.nextCursor();
+        }
     }
     private boolean confirm(String effect) { return Messages.showYesNoDialog(host.project, effect, "Действие Codex", Messages.getQuestionIcon()) == Messages.YES; }
     boolean execute(SlashCommands.Invocation command) {
@@ -101,22 +267,16 @@ final class SessionCommandActions {
                         if (host.live.getAsBoolean() && current() == original) { host.select.accept(created); if (!argument.isBlank()) host.modelPrompt.accept(argument); }
                     });
                 }
-                case "/archive", "/delete" -> {
-                    idle(); var target = current(); boolean delete = command.name().equals("/delete");
-                    if (!confirm(delete ? "Безвозвратно удалить выбранную сессию Codex, её подагентов и сохранённые боковые чаты? Локальная история связанных чатов также будет удалена. Файлы проекта не откатываются." : "Архивировать выбранную сессию? Файлы проекта сохранятся.")) return true;
+                case "/delete" -> deleteSession(current(), () -> {}, host.status);
+                case "/archive" -> {
+                    idle(); var target = current();
+                    if (!confirm("Архивировать выбранную сессию? Файлы проекта сохранятся.")) return true;
                     Runnable local = () -> {
-                        if (delete) {
-                            Set<String> removed = new HashSet<>(); removed.add(target.remoteId());
-                            boolean added;
-                            do { added = false; for (var candidate : host.sessions.get().sessions)
-                                if (!candidate.parentThreadId.isBlank() && removed.contains(candidate.parentThreadId)) added |= removed.add(candidate.remoteId());
-                            } while (added);
-                            host.sessions.get().sessions.removeIf(candidate -> candidate == target || !candidate.remoteId().isBlank() && removed.contains(candidate.remoteId()));
-                        } else { target.closed = true; target.archived = !target.remoteId().isBlank(); }
+                        target.closed = true; target.archived = !target.remoteId().isBlank();
                         if (host.live.getAsBoolean() && current() == target) host.newChat.run();
                     };
                     if (target.remoteId().isBlank()) local.run();
-                    else rpc(delete ? "thread/delete" : "thread/archive", threadParams(), result -> local.run());
+                    else rpc("thread/archive", threadParams(), result -> local.run());
                 }
                 case "/copy" -> {
                     var message = current().messages.reversed().stream().filter(m -> !m.activity && m.title.equals("Codex")).findFirst().orElseThrow(() -> new IllegalStateException("Нет ответа Codex для копирования."));
@@ -125,37 +285,7 @@ final class SessionCommandActions {
                         ApplicationManager.getApplication().invokeLater(() -> CopyPasteManager.getInstance().setContents(new StringSelection(text)));
                     });
                 }
-                case "/export" -> {
-                    JFileChooser chooser = new JFileChooser(); chooser.setSelectedFile(new java.io.File("codex-chat.md"));
-                    if (chooser.showSaveDialog(null) != JFileChooser.APPROVE_OPTION) return true;
-                    Path output = chooser.getSelectedFile().toPath();
-                    var export = new org.agty.aiassistant.security.SafeExport(output);
-                    requireSavedExportDestination(export.target());
-                    if (Files.exists(output, LinkOption.NOFOLLOW_LINKS) && !confirm("Перезаписать " + output + "?")) return true;
-                    var messages = new ArrayList<>(current().localArchive);
-                    messages.addAll(current().messages);
-                    ApplicationManager.getApplication().executeOnPooledThread(() -> {
-                        try {
-                            export.stage(writer -> {
-                                for (var message : messages) writer.append("## ").append(message.title).append("\n\n")
-                                        .append(org.agty.aiassistant.history.MessageArtifacts.getInstance().text(message)).append("\n\n");
-                            });
-                            ApplicationManager.getApplication().invokeLater(() -> {
-                                try (export) {
-                                    if (host.project.isDisposed()) return;
-                                    WriteAction.run(() -> {
-                                        requireSavedExportDestination(export.target()); export.commit();
-                                        com.intellij.openapi.vfs.LocalFileSystem.getInstance().refreshAndFindFileByNioFile(export.target());
-                                    });
-                                    host.status.accept("Экспортировано: " + output);
-                                } catch (Exception e) { host.status.accept("Экспорт не выполнен: " + e.getMessage()); }
-                            });
-                        } catch (Exception e) {
-                            try { export.close(); } catch (Exception cleanup) { e.addSuppressed(cleanup); }
-                            ApplicationManager.getApplication().invokeLater(() -> host.status.accept("Экспорт не выполнен: " + e.getMessage()));
-                        }
-                    });
-                }
+                case "/export" -> exportSession(current(), null, host.status);
                 case "/pwd" -> message("Каталог", directory().toString());
                 case "/cd" -> {
                     idle(); String path = argument.isBlank() ? Messages.showInputDialog(host.project, "Каталог для нового чата", "Рабочий каталог", null) : argument;

@@ -7,6 +7,7 @@ final class CodexUserInput {
     static void configure(JsonObject params) {
         JsonObject config = params.has("config") ? params.getAsJsonObject("config").deepCopy() : new JsonObject();
         config.addProperty("features.default_mode_request_user_input", true);
+        config.addProperty("suppress_unstable_features_warning", true);
         params.add("config", config);
     }
 
